@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "cfvpn",
+      "name": "cf-relay",
       "devDependencies": {
         "@cloudflare/workers-types": "^4.20260702.1",
         "@types/bun": "^1.5.0",

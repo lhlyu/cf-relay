@@ -1,4 +1,4 @@
-# cfvpn
+# cf-relay
 
 基于 [cmliu/edgetunnel](https://github.com/cmliu/edgetunnel)（commit `fc73682`）重构的 **Bun + TypeScript** 多模块工程，编译输出符合 Cloudflare Pages Advanced Mode 约定的 `dist/_worker.js`。
 
