@@ -1,0 +1,55 @@
+# 环境变量与本地密钥（放行模板文件）
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+
+# 依赖与运行时缓存（Bun / Node）
+node_modules/
+.bun/
+.cache/
+coverage/
+*.tsbuildinfo
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# 构建产物
+dist/
+build/
+out/
+*.wasm
+GRAINTCP_*
+
+# Cloudflare / Wrangler 本地状态
+.wrangler/
+.mf/
+wrangler.local.toml
+wrangler-install.log
+
+# 本地临时文件与测速产物
+demo/
+tmp/
+.workbuddy/
+result.csv
+ip.txt
+ipv6.txt
+
+# 编辑器与操作系统
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# 日志文件
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+log/
+logs/
