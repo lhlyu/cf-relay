@@ -1,8 +1,7 @@
-import { concatByteArrays, toUint8Array } from "../protocols/parsers.ts";
-import { getByteLength } from "../protocols/xhttp.ts";
-import { stripIPv6Brackets, textDecoder, textEncoder } from "./tls-client.ts";
-import { queryDoh } from "../utils/common.ts";
+import { stripIPv6Brackets } from "./tls-client.ts";
+import { concatByteArrays, getByteLength, queryDoh, TEXT_DECODER, TEXT_ENCODER, toUint8Array, withTimeout } from "../utils/common.ts";
 
+export { withTimeout };
 export const CONNECT_TIMEOUT_MS = 9999;
 
 const TURN_STUN_MAGIC_COOKIE = new Uint8Array([0x21, 0x12, 0xa4, 0x42]);
@@ -19,18 +18,6 @@ const TURN_STUN_ATTR = {
 	XOR_PEER_ADDRESS: 0x0012, REALM: 0x0014, NONCE: 0x0015,
 	REQUESTED_TRANSPORT: 0x0019, CONNECTION_ID: 0x002a
 };
-
-export async function withTimeout(promise: any, timeoutMs: number, message: any) {
-	let timer;
-	try {
-		return await Promise.race([
-			promise,
-			new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeoutMs) })
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
-}
 
 export function isIPv4(value: any) {
 	const parts = String(value || '').split('.');
@@ -174,11 +161,11 @@ export async function turnConnect(proxy: any, targetHost: string, targetPort: nu
 			const nonce = message.attributes[TURN_STUN_ATTR.NONCE];
 			if (!realmBytes || !nonce?.byteLength) throw new Error('TURN authentication challenge is missing realm or nonce');
 
-			const realm = textDecoder.decode(realmBytes);
-			integrityKey = new Uint8Array(await crypto.subtle.digest('MD5', textEncoder.encode(`${proxy.username}:${realm}:${proxy.password}`)));
+			const realm = TEXT_DECODER.decode(realmBytes);
+			integrityKey = new Uint8Array(await crypto.subtle.digest('MD5', TEXT_ENCODER.encode(`${proxy.username}:${realm}:${proxy.password}`)));
 			authAttributes = [
-				createTurnStunAttribute(TURN_STUN_ATTR.USERNAME, textEncoder.encode(proxy.username)),
-				createTurnStunAttribute(TURN_STUN_ATTR.REALM, textEncoder.encode(realm)),
+				createTurnStunAttribute(TURN_STUN_ATTR.USERNAME, TEXT_ENCODER.encode(proxy.username)),
+				createTurnStunAttribute(TURN_STUN_ATTR.REALM, TEXT_ENCODER.encode(realm)),
 				createTurnStunAttribute(TURN_STUN_ATTR.NONCE, nonce)
 			];
 

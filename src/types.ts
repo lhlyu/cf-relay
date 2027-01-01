@@ -47,22 +47,45 @@ export type TcpConnector = (
   init?: SocketOptions,
 ) => WorkerSocket;
 
+export interface ParsedProxyAddress {
+  username?: string | null;
+  password?: string | null;
+  hostname: string;
+  port: number;
+}
+
+export interface TrojanFallbackTarget {
+  hostname: string;
+  port: number;
+}
+
+export interface RequestRuntimeConfig {
+  debugLogging: boolean;
+  preloadRaceDial: boolean;
+  tcpConcurrentDialCount: number;
+  proxyConcurrentDialCount: number;
+  socks5Whitelist: string[];
+  socks5WhitelistPatterns: RegExp[];
+}
+
 export interface ProxyContext {
-  trojanFallbackAddress?: string | null;
+  trojanFallbackAddress?: TrojanFallbackTarget | null;
   proxyIp?: string;
   proxyType?: string | null;
   proxyAccount?: string;
   proxyGlobal?: boolean;
-  proxyParams?: Record<string, any>;
+  proxyParams?: Partial<ParsedProxyAddress> & Record<string, any>;
   proxyFallback?: boolean;
+  runtime?: RequestRuntimeConfig;
   [key: string]: any;
 }
 
 export type ConfigJson = Record<string, any>;
 
 export interface RuntimeState {
-  configJson: ConfigJson | undefined;
+  cachedSocks5WhitelistKey: string | null;
   cachedSocks5Whitelist: string[] | null;
+  cachedSocks5WhitelistPatterns: RegExp[] | null;
   debugLogging: boolean;
   socks5Whitelist: string[];
   tcpConcurrentDialCount: number;

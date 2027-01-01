@@ -2,6 +2,30 @@
 
 本项目基于 [cmliu/edgetunnel](https://github.com/cmliu/edgetunnel)（commit `fc73682`）衍生重构，保留下方上游历史记录以供溯源。
 
+## [1.1.0] - 2027-01-01
+
+### Changed
+
+- **彻底消除跨请求状态竞争**：移除全局共享的 `runtimeState.configJson`，将 `loadConfigJson` 改为返回请求级局部对象，并将并发拨号数、预加载竞速开关与预编译白名单正则封装至请求级 `RequestRuntimeConfig` 透传，避免并发请求互相覆盖配置。
+- **模块化重构入口路由**：将 `src/index.ts` 中 550+ 行巨型 `fetch` 拆分为 `handleAdminRequest`、`handleAdminCheckRequest`、`handleSubscriptionRequest`、`handleCamouflageProxy` 等独立函数，并消除 `admin/init` 重复配置加载与 `ADD.txt` 重复 KV 读取。
+- **性能优化与依赖解耦**：
+  - 将字节处理、`withTimeout`、`findHttpHeaderEnd`、`TEXT_ENCODER`/`TEXT_DECODER` 统一收敛到 `src/utils/common.ts`，消除跨层循环依赖与热路径重复分配。
+  - 优化 `sha224` 为纯 `Uint8Array`/`Uint32Array` 实现并增加有界字节缓存，同时将 XHTTP Huffman 位长表与 204 响应体提升为模块级常量。
+  - 优化 `queryDoh` 使用 `Map` 缓存（按 endpoint 隔离）与并发请求去重；`resolveAddressPort` 支持多域名并发解析；`loadConfigJson` 并发读取 `tg.json` 与 `cf.json`；`recordRequestLog` 改为按估算批量裁剪避免大日志 `O(N^2)` 序列化。
+  - 优化 `randomizePath` 为无偏 `O(1)` 抽样，`HOSTS` 洗牌改用 Fisher-Yates 算法。
+- **扁平化嵌套与代码风格治理**：
+  - 将 gRPC 流泵、WS SS 加密会话与测速响应器、XHTTP 首包解析、Sing-box 迁移与优选 API 解析、管理后台探测与订阅渲染提取为独立具名函数，大幅压低深层嵌套。
+  - 统一 SOCKS/Trojan/VLESS/SS 地址解析与 TLS 分片/ECH 参数构建，消除跨文件重复代码与不可达死分支。
+  - 全面清理压缩风格与写法陋习：清除 `tls-client.ts` 中 28 处 `!0`/`!1` 布尔简写与巨型逗号赋值表达式，消除全部 `for (; ;)`、`==`/`!=`、`/** @type */` JSDoc 强转、空真分支 `if (...) {} else` 与多层嵌套三元表达式。
+- **安全与类型严谨性**：统一使用常量时间比较 `timingSafeEqualString` 校验登录密码、Cookie 与订阅 Token；开启 `noUnusedLocals` 与 `noUnusedParameters`；扩充核心工具、协议解析、路由与订阅热补丁单元测试。
+
+### Fixed
+
+- 修复 `stream.ts`、`tls-client.ts`、`subscription.ts` 中 `setTimeout` 定时器未在 `finally` 释放的泄漏问题，以及 `forwardUdpData` 结束/异常时上游 socket 未关闭的问题。
+- 修复 `GO2SOCKS5` 白名单匹配中未转义 `.` 导致正则误匹配及 `env.GO2SOCKS5` 变更后缓存粘滞的问题。
+- 修复 `httpConnect` 中低效的 `new Uint8Array([...a, ...b])` 拼接、`readXhttpFirstPacket` 缺少首包体积上限、`fetchOptimizedIpApis` 编码回退重复消费 `response.text()` 及 `patchSurgeSubscription` 缺失 `sni=` 字段时抛异常的问题。
+- 为 `tg-proxy` 中的 `hmacKeyCache` 增加容量上限，并在 `DELETE /api/v1/session` 时同步清理过期 lease。
+
 ## [1.0.0] - 2026-12-31
 
 ### Changed

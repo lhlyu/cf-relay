@@ -1,4 +1,4 @@
-import { toUint8Array } from "../protocols/parsers.ts";
+import { TEXT_DECODER, TEXT_ENCODER, toUint8Array, withTimeout } from "../utils/common.ts";
 
 const TLS_VERSION_10 = 769, TLS_VERSION_12 = 771, TLS_VERSION_13 = 772;
 
@@ -12,22 +12,22 @@ const ALERT_CLOSE_NOTIFY = 0, ALERT_LEVEL_WARNING = 1, ALERT_UNRECOGNIZED_NAME =
 
 const shouldIgnoreTlsAlert = (fragment: any) => fragment?.[0] === ALERT_LEVEL_WARNING && fragment?.[1] === ALERT_UNRECOGNIZED_NAME;
 
-export const textEncoder = new TextEncoder();
+export const textEncoder = TEXT_ENCODER;
 
-export const textDecoder = new TextDecoder();
+export const textDecoder = TEXT_DECODER;
 
 const EMPTY_BYTES = new Uint8Array(0);
 
 const CIPHER_SUITES_BY_ID = new Map([
-	[4865, { id: 4865, keyLen: 16, ivLen: 12, hash: "SHA-256", tls13: !0 }],
-	[4866, { id: 4866, keyLen: 32, ivLen: 12, hash: "SHA-384", tls13: !0 }],
-	[4867, { id: 4867, keyLen: 32, ivLen: 12, hash: "SHA-256", tls13: !0, chacha: !0 }],
+	[4865, { id: 4865, keyLen: 16, ivLen: 12, hash: "SHA-256", tls13: true }],
+	[4866, { id: 4866, keyLen: 32, ivLen: 12, hash: "SHA-384", tls13: true }],
+	[4867, { id: 4867, keyLen: 32, ivLen: 12, hash: "SHA-256", tls13: true, chacha: true }],
 	[49199, { id: 49199, keyLen: 16, ivLen: 4, hash: "SHA-256", kex: "ECDHE" }],
 	[49200, { id: 49200, keyLen: 32, ivLen: 4, hash: "SHA-384", kex: "ECDHE" }],
-	[52392, { id: 52392, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: !0 }],
+	[52392, { id: 52392, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: true }],
 	[49195, { id: 49195, keyLen: 16, ivLen: 4, hash: "SHA-256", kex: "ECDHE" }],
 	[49196, { id: 49196, keyLen: 32, ivLen: 4, hash: "SHA-384", kex: "ECDHE" }],
-	[52393, { id: 52393, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: !0 }]
+	[52393, { id: 52393, keyLen: 32, ivLen: 12, hash: "SHA-256", kex: "ECDHE", chacha: true }],
 ]);
 
 const GROUPS_BY_ID = new Map([[29, "X25519"], [23, "P-256"]]);
@@ -57,7 +57,7 @@ const concatBytes = (...chunks: any[]) => {
 const randomBytes = (length: any) => crypto.getRandomValues(new Uint8Array(length));
 
 const constantTimeEqual = (left: any, right: any) => {
-	if (!left || !right || left.length !== right.length) return !1;
+	if (!left || !right || left.length !== right.length) return false;
 	let diff = 0; for (let index = 0; index < left.length; index++) diff |= left[index] ^ right[index];
 	return 0 === diff
 };
@@ -65,7 +65,7 @@ const constantTimeEqual = (left: any, right: any) => {
 const hashByteLength = (hash: any) => "SHA-512" === hash ? 64 : "SHA-384" === hash ? 48 : 32;
 
 async function hmac(hash: any, key: any, data: any) {
-	const cryptoKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash }, !1, ["sign"]);
+	const cryptoKey = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash }, false, ["sign"]);
 	return new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, data))
 }
 
@@ -100,20 +100,20 @@ async function hkdfExpandLabel(hash: any, secret: any, label: any, context: any,
 }
 
 async function generateKeyShare(group = "P-256") {
-	const algorithm = "X25519" === group ? { name: "X25519" } : { name: "ECDH", namedCurve: group };
-	const keyPair = (await crypto.subtle.generateKey(algorithm, !0, ["deriveBits"])) as CryptoKeyPair;
+	const algorithm = group === "X25519" ? { name: "X25519" } : { name: "ECDH", namedCurve: group };
+	const keyPair = (await crypto.subtle.generateKey(algorithm, true, ["deriveBits"])) as CryptoKeyPair;
 	const publicKeyRaw = (await crypto.subtle.exportKey("raw", keyPair.publicKey)) as ArrayBuffer;
-	return { keyPair, publicKeyRaw: new Uint8Array(publicKeyRaw) }
+	return { keyPair, publicKeyRaw: new Uint8Array(publicKeyRaw) };
 }
 
 async function deriveSharedSecret(privateKey: any, peerPublicKey: any, group = "P-256") {
-	const algorithm = "X25519" === group ? { name: "X25519" } : { name: "ECDH", namedCurve: group },
-		peerKey = await crypto.subtle.importKey("raw", peerPublicKey, algorithm, !1, []),
-		bits = "P-384" === group ? 384 : "P-521" === group ? 528 : 256;
-	return new Uint8Array(await crypto.subtle.deriveBits(/** @type {any} */({ name: algorithm.name, public: peerKey }), privateKey, bits))
+	const algorithm = group === "X25519" ? { name: "X25519" } : { name: "ECDH", namedCurve: group };
+	const peerKey = await crypto.subtle.importKey("raw", peerPublicKey, algorithm, false, []);
+	const bits = group === "P-384" ? 384 : group === "P-521" ? 528 : 256;
+	return new Uint8Array(await crypto.subtle.deriveBits({ name: algorithm.name, public: peerKey } as EcdhKeyDeriveParams, privateKey, bits));
 }
 
-async function importAesGcmKey(key: any, usages: any) { return crypto.subtle.importKey("raw", key, { name: "AES-GCM" }, !1, usages) }
+async function importAesGcmKey(key: any, usages: any) { return crypto.subtle.importKey("raw", key, { name: "AES-GCM" }, false, usages); }
 
 async function aesGcmEncryptWithKey(cryptoKey: any, initializationVector: any, plaintext: any, additionalData: any) {
 	return new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: initializationVector, additionalData, tagLength: 128 }, cryptoKey, plaintext))
@@ -133,10 +133,12 @@ function chacha20Block(key: any, counter: any, nonce: any) {
 	const state = new Uint32Array(16);
 	state[0] = 1634760805, state[1] = 857760878, state[2] = 2036477234, state[3] = 1797285236;
 	const keyView = new DataView(key.buffer, key.byteOffset, key.byteLength);
-	for (let wordIndex = 0; wordIndex < 8; wordIndex++) state[4 + wordIndex] = keyView.getUint32(4 * wordIndex, !0);
+	for (let wordIndex = 0; wordIndex < 8; wordIndex++) state[4 + wordIndex] = keyView.getUint32(4 * wordIndex, true);
 	state[12] = counter;
 	const nonceView = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
-	state[13] = nonceView.getUint32(0, !0), state[14] = nonceView.getUint32(4, !0), state[15] = nonceView.getUint32(8, !0);
+	state[13] = nonceView.getUint32(0, true);
+	state[14] = nonceView.getUint32(4, true);
+	state[15] = nonceView.getUint32(8, true);
 	const workingState = new Uint32Array(state);
 	for (let round = 0; round < 10; round++) chachaQuarterRound(workingState, 0, 4, 8, 12), chachaQuarterRound(workingState, 1, 5, 9, 13), chachaQuarterRound(workingState, 2, 6, 10, 14), chachaQuarterRound(workingState, 3, 7, 11, 15), chachaQuarterRound(workingState, 0, 5, 10, 15), chachaQuarterRound(workingState, 1, 6, 11, 12), chachaQuarterRound(workingState, 2, 7, 8, 13), chachaQuarterRound(workingState, 3, 4, 9, 14);
 	for (let wordIndex = 0; wordIndex < 16; wordIndex++) workingState[wordIndex] = workingState[wordIndex] + state[wordIndex] >>> 0;
@@ -191,7 +193,8 @@ function chacha20Poly1305Encrypt(key: any, nonce: any, plaintext: any, additiona
 		macData = new Uint8Array(additionalData.length + aadPadding + ciphertext.length + ciphertextPadding + 16);
 	macData.set(additionalData, 0), macData.set(ciphertext, additionalData.length + aadPadding);
 	const lengthView = new DataView(macData.buffer, additionalData.length + aadPadding + ciphertext.length + ciphertextPadding);
-	lengthView.setBigUint64(0, BigInt(additionalData.length), !0), lengthView.setBigUint64(8, BigInt(ciphertext.length), !0);
+	lengthView.setBigUint64(0, BigInt(additionalData.length), true);
+	lengthView.setBigUint64(8, BigInt(ciphertext.length), true);
 	const tag = poly1305Mac(polyKey, macData);
 	return concatBytes(ciphertext, tag)
 }
@@ -206,7 +209,8 @@ function chacha20Poly1305Decrypt(key: any, nonce: any, ciphertext: any, addition
 		macData = new Uint8Array(additionalData.length + aadPadding + encryptedData.length + ciphertextPadding + 16);
 	macData.set(additionalData, 0), macData.set(encryptedData, additionalData.length + aadPadding);
 	const lengthView = new DataView(macData.buffer, additionalData.length + aadPadding + encryptedData.length + ciphertextPadding);
-	lengthView.setBigUint64(0, BigInt(additionalData.length), !0), lengthView.setBigUint64(8, BigInt(encryptedData.length), !0);
+	lengthView.setBigUint64(0, BigInt(additionalData.length), true);
+	lengthView.setBigUint64(8, BigInt(encryptedData.length), true);
 	const expectedTag = poly1305Mac(polyKey, macData);
 	let diff = 0;
 	for (let index = 0; index < 16; index++) diff |= tag[index] ^ expectedTag[index];
@@ -341,9 +345,10 @@ function parseEncryptedExtensions(body: any) {
 	return parsed
 }
 
-function buildClientHello(clientRandom: any, serverName: any, keyShares: any, { tls13: enableTls13 = !0, tls12: enableTls12 = !0, alpn = null, chacha = !0 }: any = {}) {
-	const cipherIds = [];
-	enableTls13 && cipherIds.push(4865, 4866, ...(chacha ? [4867] : [])), enableTls12 && cipherIds.push(49199, 49200, 49195, 49196, ...(chacha ? [52392, 52393] : []));
+function buildClientHello(clientRandom: any, serverName: any, keyShares: any, { tls13: enableTls13 = true, tls12: enableTls12 = true, alpn = null, chacha = true }: any = {}) {
+	const cipherIds: number[] = [];
+	if (enableTls13) cipherIds.push(4865, 4866, ...(chacha ? [4867] : []));
+	if (enableTls12) cipherIds.push(49199, 49200, 49195, 49196, ...(chacha ? [52392, 52393] : []));
 	const cipherBytes = tlsBytes(...cipherIds.flatMap(uint16be)),
 		extensions = [tlsBytes(255, 1, 0, 1, 0)];
 	if (serverName) {
@@ -374,10 +379,15 @@ function buildClientHello(clientRandom: any, serverName: any, keyShares: any, { 
 	return buildHandshakeMessage(HANDSHAKE_TYPE_CLIENT_HELLO, tlsBytes(uint16be(TLS_VERSION_12), clientRandom, 0, uint16be(cipherBytes.length), cipherBytes, 1, 0, uint16be(extensionsBytes.length), extensionsBytes))
 }
 
-const uint64be = (sequenceNumber: any) => { const bytes = new Uint8Array(8); return new DataView(bytes.buffer).setBigUint64(0, sequenceNumber, !1), bytes },
-	xorSequenceIntoIv = (initializationVector: any, sequenceNumber: any) => {
-		const nonce = initializationVector.slice(),
-			sequenceBytes = uint64be(sequenceNumber);
+const uint64be = (sequenceNumber: any) => {
+	const bytes = new Uint8Array(8);
+	new DataView(bytes.buffer).setBigUint64(0, sequenceNumber, false);
+	return bytes;
+};
+
+const xorSequenceIntoIv = (initializationVector: any, sequenceNumber: any) => {
+	const nonce = initializationVector.slice();
+	const sequenceBytes = uint64be(sequenceNumber);
 		for (let index = 0; index < 8; index++) nonce[nonce.length - 8 + index] ^= sequenceBytes[index];
 		return nonce
 	},
@@ -427,179 +437,287 @@ export class TlsClient {
 	ecdhKeyPair: CryptoKeyPair | null;
 	sawCert: boolean;
 	constructor(socket: any, options: any = {}) {
-		if (this.socket = socket, this.serverName = options.serverName || "", this.supportTls13 = !1 !== options.tls13, this.supportTls12 = !1 !== options.tls12, !this.supportTls13 && !this.supportTls12) throw new Error("At least one TLS version must be enabled");
-		this.alpnProtocols = Array.isArray(options.alpn) ? options.alpn : options.alpn ? [options.alpn] : null, this.allowChacha = options.allowChacha !== false, this.timeout = options.timeout ?? 3e4, this.clientRandom = randomBytes(32), this.serverRandom = null, this.handshakeChunks = [], this.handshakeComplete = !1, this.negotiatedAlpn = null, this.cipherSuite = null, this.cipherConfig = null, this.isTls13 = !1, this.masterSecret = null, this.handshakeSecret = null, this.clientWriteKey = null, this.serverWriteKey = null, this.clientWriteIv = null, this.serverWriteIv = null, this.clientHandshakeKey = null, this.serverHandshakeKey = null, this.clientHandshakeIv = null, this.serverHandshakeIv = null, this.clientAppKey = null, this.serverAppKey = null, this.clientAppIv = null, this.serverAppIv = null, this.clientWriteCryptoKey = null, this.serverWriteCryptoKey = null, this.clientHandshakeCryptoKey = null, this.serverHandshakeCryptoKey = null, this.clientAppCryptoKey = null, this.serverAppCryptoKey = null, this.clientSeqNum = 0n, this.serverSeqNum = 0n, this.recordParser = new TlsRecordParser, this.handshakeParser = new TlsHandshakeParser, this.keyPairs = new Map, this.ecdhKeyPair = null, this.sawCert = !1
+		this.socket = socket;
+		this.serverName = options.serverName || "";
+		this.supportTls13 = options.tls13 !== false;
+		this.supportTls12 = options.tls12 !== false;
+		if (!this.supportTls13 && !this.supportTls12) throw new Error("At least one TLS version must be enabled");
+
+		this.alpnProtocols = Array.isArray(options.alpn) ? options.alpn : options.alpn ? [options.alpn] : null;
+		this.allowChacha = options.allowChacha !== false;
+		this.timeout = options.timeout ?? 30_000;
+		this.clientRandom = randomBytes(32);
+		this.serverRandom = null;
+		this.handshakeChunks = [];
+		this.handshakeComplete = false;
+		this.negotiatedAlpn = null;
+		this.cipherSuite = null;
+		this.cipherConfig = null;
+		this.isTls13 = false;
+		this.masterSecret = null;
+		this.handshakeSecret = null;
+		this.clientWriteKey = null;
+		this.serverWriteKey = null;
+		this.clientWriteIv = null;
+		this.serverWriteIv = null;
+		this.clientHandshakeKey = null;
+		this.serverHandshakeKey = null;
+		this.clientHandshakeIv = null;
+		this.serverHandshakeIv = null;
+		this.clientAppKey = null;
+		this.serverAppKey = null;
+		this.clientAppIv = null;
+		this.serverAppIv = null;
+		this.clientWriteCryptoKey = null;
+		this.serverWriteCryptoKey = null;
+		this.clientHandshakeCryptoKey = null;
+		this.serverHandshakeCryptoKey = null;
+		this.clientAppCryptoKey = null;
+		this.serverAppCryptoKey = null;
+		this.clientSeqNum = 0n;
+		this.serverSeqNum = 0n;
+		this.recordParser = new TlsRecordParser();
+		this.handshakeParser = new TlsHandshakeParser();
+		this.keyPairs = new Map();
+		this.ecdhKeyPair = null;
+		this.sawCert = false;
 	}
-	recordHandshake(chunk: any) { this.handshakeChunks.push(chunk) }
-	transcript() { return 1 === this.handshakeChunks.length ? this.handshakeChunks[0] : concatBytes(...this.handshakeChunks) }
-	getCipherConfig(cipherSuite: any) { return CIPHER_SUITES_BY_ID.get(cipherSuite) || null }
-	async readChunk(reader: any) { return this.timeout ? Promise.race([reader.read(), new Promise(((_resolve, reject) => setTimeout((() => reject(new Error("TLS read timeout"))), this.timeout)))]) : reader.read() }
+	recordHandshake(chunk: any) { this.handshakeChunks.push(chunk); }
+	transcript() { return this.handshakeChunks.length === 1 ? this.handshakeChunks[0] : concatBytes(...this.handshakeChunks); }
+	getCipherConfig(cipherSuite: any) { return CIPHER_SUITES_BY_ID.get(cipherSuite) || null; }
+	async readChunk(reader: any) { return this.timeout ? withTimeout(reader.read(), this.timeout, "TLS read timeout") : reader.read(); }
 	async readRecordsUntil(reader: any, predicate: any, closedError: any) {
-		for (; ;) {
+		while (true) {
 			let record;
-			for (; record = this.recordParser.next();)
+			while ((record = this.recordParser.next())) {
 				if (await predicate(record)) return;
+			}
 			const { value, done } = await this.readChunk(reader);
 			if (done) throw new Error(closedError);
-			this.recordParser.feed(value)
+			this.recordParser.feed(value);
 		}
 	}
 	async readHandshakeUntil(reader: any, predicate: any, closedError: any) {
-		for (let message; message = this.handshakeParser.next();)
+		let message;
+		while ((message = this.handshakeParser.next())) {
 			if (await predicate(message)) return;
-		return this.readRecordsUntil(reader, (async (record: any) => {
+		}
+		return this.readRecordsUntil(reader, async (record: any) => {
 			if (record.type === CONTENT_TYPE_ALERT) {
 				if (shouldIgnoreTlsAlert(record.fragment)) return;
 				throw new Error(`TLS Alert: ${record.fragment[1]}`);
 			}
 			if (record.type === CONTENT_TYPE_HANDSHAKE) {
 				this.handshakeParser.feed(record.fragment);
-				for (let message; message = this.handshakeParser.next();)
-					if (await predicate(message)) return 1
+				let hsMsg;
+				while ((hsMsg = this.handshakeParser.next())) {
+					if (await predicate(hsMsg)) return true;
+				}
 			}
-		}), closedError)
+		}, closedError);
 	}
-	async acceptCertificate(certificate: any) { if (!certificate?.length) throw new Error("Empty certificate"); this.sawCert = !0 }
+	async acceptCertificate(certificate: any) {
+		if (!certificate?.length) throw new Error("Empty certificate");
+		this.sawCert = true;
+	}
 	async handshake() {
 		const [p256Share, x25519Share] = await Promise.all([generateKeyShare("P-256"), generateKeyShare("X25519")]);
-		this.keyPairs = new Map([[23, p256Share], [29, x25519Share]]), this.ecdhKeyPair = p256Share.keyPair;
-		const reader = this.socket.readable.getReader(),
-			writer = this.socket.writable.getWriter();
+		this.keyPairs = new Map([[23, p256Share], [29, x25519Share]]);
+		this.ecdhKeyPair = p256Share.keyPair;
+		const reader = this.socket.readable.getReader();
+		const writer = this.socket.writable.getWriter();
 		try {
-			const clientHello = buildClientHello(this.clientRandom, this.serverName, { x25519: x25519Share.publicKeyRaw, p256: p256Share.publicKeyRaw }, { tls13: this.supportTls13, tls12: this.supportTls12, alpn: this.alpnProtocols, chacha: this.allowChacha });
-			this.recordHandshake(clientHello), await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientHello, TLS_VERSION_10));
+			const clientHello = buildClientHello(
+				this.clientRandom,
+				this.serverName,
+				{ x25519: x25519Share.publicKeyRaw, p256: p256Share.publicKeyRaw },
+				{ tls13: this.supportTls13, tls12: this.supportTls12, alpn: this.alpnProtocols, chacha: this.allowChacha },
+			);
+			this.recordHandshake(clientHello);
+			await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientHello, TLS_VERSION_10));
 			const serverHello = await this.receiveServerHello(reader);
 			if (serverHello.isHRR) throw new Error("HelloRetryRequest is not supported by TLSClientMini");
 			if (serverHello.keyShare?.group && this.keyPairs.has(serverHello.keyShare.group)) {
-				const selectedKeyPair = this.keyPairs.get(serverHello.keyShare.group);
-				this.ecdhKeyPair = selectedKeyPair.keyPair
+				this.ecdhKeyPair = this.keyPairs.get(serverHello.keyShare.group).keyPair;
 			}
-			serverHello.isTls13 ? await this.handshakeTls13(reader, writer, serverHello) : await this.handshakeTls12(reader, writer), this.handshakeComplete = !0
+			if (serverHello.isTls13) {
+				await this.handshakeTls13(reader, writer, serverHello);
+			} else {
+				await this.handshakeTls12(reader, writer);
+			}
+			this.handshakeComplete = true;
 		} finally {
-			reader.releaseLock(), writer.releaseLock()
+			reader.releaseLock();
+			writer.releaseLock();
 		}
 	}
 	async receiveServerHello(reader: any) {
-		for (; ;) {
+		while (true) {
 			const { value, done } = await this.readChunk(reader);
 			if (done) throw new Error("Connection closed waiting for ServerHello");
+			this.recordParser.feed(value);
 			let record;
-			for (this.recordParser.feed(value); record = this.recordParser.next();) {
+			while ((record = this.recordParser.next())) {
 				if (record.type === CONTENT_TYPE_ALERT) {
 					if (shouldIgnoreTlsAlert(record.fragment)) continue;
 					throw new Error(`TLS Alert: level=${record.fragment[0]}, desc=${record.fragment[1]}`);
 				}
 				if (record.type !== CONTENT_TYPE_HANDSHAKE) continue;
+				this.handshakeParser.feed(record.fragment);
 				let message;
-				for (this.handshakeParser.feed(record.fragment); message = this.handshakeParser.next();) {
+				while ((message = this.handshakeParser.next())) {
 					if (message.type !== HANDSHAKE_TYPE_SERVER_HELLO) continue;
 					this.recordHandshake(message.raw);
 					const serverHello = parseServerHello(message.body);
-					if (this.serverRandom = serverHello.serverRandom, this.cipherSuite = serverHello.cipherSuite, this.cipherConfig = this.getCipherConfig(serverHello.cipherSuite), this.isTls13 = serverHello.isTls13, this.negotiatedAlpn = serverHello.alpn || null, !this.cipherConfig) throw new Error(`Unsupported cipher suite: 0x${serverHello.cipherSuite.toString(16)}`);
-					return serverHello
+					this.serverRandom = serverHello.serverRandom;
+					this.cipherSuite = serverHello.cipherSuite;
+					this.cipherConfig = this.getCipherConfig(serverHello.cipherSuite);
+					this.isTls13 = serverHello.isTls13;
+					this.negotiatedAlpn = serverHello.alpn || null;
+					if (!this.cipherConfig) throw new Error(`Unsupported cipher suite: 0x${serverHello.cipherSuite.toString(16)}`);
+					return serverHello;
 				}
 			}
 		}
 	}
 	async handshakeTls12(reader: any, writer: any) {
 		let serverKeyExchange: { namedCurve: number; serverPublicKey: Uint8Array } | null = null;
-		let clientCertRequested = !1;
-		if (await this.readHandshakeUntil(reader, (async (message: any) => {
+		let clientCertRequested = false;
+		await this.readHandshakeUntil(reader, async (message: any) => {
 			switch (message.type) {
 				case HANDSHAKE_TYPE_CERTIFICATE: {
 					this.recordHandshake(message.raw);
 					const certificate = extractLeafCertificate(message.body, 1);
 					if (!certificate) throw new Error("Missing TLS 1.2 certificate");
 					await this.acceptCertificate(certificate);
-					break
+					break;
 				}
 				case HANDSHAKE_TYPE_SERVER_KEY_EXCHANGE:
-					this.recordHandshake(message.raw), serverKeyExchange = parseServerKeyExchange(message.body);
+					this.recordHandshake(message.raw);
+					serverKeyExchange = parseServerKeyExchange(message.body);
 					break;
 				case HANDSHAKE_TYPE_SERVER_HELLO_DONE:
-					return this.recordHandshake(message.raw), 1;
+					this.recordHandshake(message.raw);
+					return true;
 				case HANDSHAKE_TYPE_CERTIFICATE_REQUEST:
-					this.recordHandshake(message.raw), clientCertRequested = !0;
+					this.recordHandshake(message.raw);
+					clientCertRequested = true;
 					break;
 				default:
-					this.recordHandshake(message.raw)
+					this.recordHandshake(message.raw);
 			}
-		}), "Connection closed during TLS 1.2 handshake"), !this.sawCert) throw new Error("Missing TLS 1.2 leaf certificate");
-		const serverKeyExchangeData = /** @type {{ namedCurve: number, serverPublicKey: Uint8Array } | null} */ (serverKeyExchange);
+		}, "Connection closed during TLS 1.2 handshake");
+
+		if (!this.sawCert) throw new Error("Missing TLS 1.2 leaf certificate");
+		const serverKeyExchangeData = serverKeyExchange as { namedCurve: number; serverPublicKey: Uint8Array } | null;
 		if (!serverKeyExchangeData) throw new Error("Missing TLS 1.2 ServerKeyExchange");
+
 		const curveName = GROUPS_BY_ID.get(serverKeyExchangeData.namedCurve);
 		if (!curveName) throw new Error(`Unsupported named curve: 0x${serverKeyExchangeData.namedCurve.toString(16)}`);
 		const keyShare = this.keyPairs.get(serverKeyExchangeData.namedCurve);
 		if (!keyShare) throw new Error(`Missing key pair for curve: 0x${serverKeyExchangeData.namedCurve.toString(16)}`);
-		const preMasterSecret = await deriveSharedSecret(keyShare.keyPair.privateKey, serverKeyExchangeData.serverPublicKey, curveName),
-			clientKeyExchange = buildHandshakeMessage(HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE, tlsBytes(keyShare.publicKeyRaw.length, keyShare.publicKeyRaw));
+
+		const preMasterSecret = await deriveSharedSecret(keyShare.keyPair.privateKey, serverKeyExchangeData.serverPublicKey, curveName);
+		const clientKeyExchange = buildHandshakeMessage(HANDSHAKE_TYPE_CLIENT_KEY_EXCHANGE, tlsBytes(keyShare.publicKeyRaw.length, keyShare.publicKeyRaw));
 		if (clientCertRequested) {
 			const emptyCertificate = buildHandshakeMessage(HANDSHAKE_TYPE_CERTIFICATE, tlsBytes(0, 0, 0));
-			this.recordHandshake(emptyCertificate), await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, emptyCertificate))
+			this.recordHandshake(emptyCertificate);
+			await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, emptyCertificate));
 		}
 		this.recordHandshake(clientKeyExchange);
+
 		const hashName = this.cipherConfig.hash;
 		this.masterSecret = await tls12Prf(preMasterSecret, "master secret", concatBytes(this.clientRandom, this.serverRandom), 48, hashName);
-		const keyLen = this.cipherConfig.keyLen,
-			ivLen = this.cipherConfig.ivLen,
-			keyBlock = await tls12Prf(this.masterSecret, "key expansion", concatBytes(this.serverRandom, this.clientRandom), 2 * keyLen + 2 * ivLen, hashName);
-		this.clientWriteKey = keyBlock.slice(0, keyLen), this.serverWriteKey = keyBlock.slice(keyLen, 2 * keyLen), this.clientWriteIv = keyBlock.slice(2 * keyLen, 2 * keyLen + ivLen), this.serverWriteIv = keyBlock.slice(2 * keyLen + ivLen, 2 * keyLen + 2 * ivLen);
-		if (!this.cipherConfig.chacha) [this.clientWriteCryptoKey, this.serverWriteCryptoKey] = await Promise.all([importAesGcmKey(this.clientWriteKey, ["encrypt"]), importAesGcmKey(this.serverWriteKey, ["decrypt"])]);
-		await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientKeyExchange)), await writer.write(buildTlsRecord(CONTENT_TYPE_CHANGE_CIPHER_SPEC, tlsBytes(1)));
-		const clientVerifyData = await tls12Prf(this.masterSecret, "client finished", await digestBytes(hashName, this.transcript()), 12, hashName),
-			finishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientVerifyData);
-		this.recordHandshake(finishedMessage), await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, await this.encryptTls12(finishedMessage, CONTENT_TYPE_HANDSHAKE)));
-		let sawChangeCipherSpec = !1;
-		await this.readRecordsUntil(reader, (async (record: any) => {
+		const keyLen = this.cipherConfig.keyLen;
+		const ivLen = this.cipherConfig.ivLen;
+		const keyBlock = await tls12Prf(this.masterSecret, "key expansion", concatBytes(this.serverRandom, this.clientRandom), 2 * keyLen + 2 * ivLen, hashName);
+		this.clientWriteKey = keyBlock.slice(0, keyLen);
+		this.serverWriteKey = keyBlock.slice(keyLen, 2 * keyLen);
+		this.clientWriteIv = keyBlock.slice(2 * keyLen, 2 * keyLen + ivLen);
+		this.serverWriteIv = keyBlock.slice(2 * keyLen + ivLen, 2 * keyLen + 2 * ivLen);
+
+		if (!this.cipherConfig.chacha) {
+			[this.clientWriteCryptoKey, this.serverWriteCryptoKey] = await Promise.all([
+				importAesGcmKey(this.clientWriteKey, ["encrypt"]),
+				importAesGcmKey(this.serverWriteKey, ["decrypt"]),
+			]);
+		}
+		await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, clientKeyExchange));
+		await writer.write(buildTlsRecord(CONTENT_TYPE_CHANGE_CIPHER_SPEC, tlsBytes(1)));
+
+		const clientVerifyData = await tls12Prf(this.masterSecret, "client finished", await digestBytes(hashName, this.transcript()), 12, hashName);
+		const finishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientVerifyData);
+		this.recordHandshake(finishedMessage);
+		await writer.write(buildTlsRecord(CONTENT_TYPE_HANDSHAKE, await this.encryptTls12(finishedMessage, CONTENT_TYPE_HANDSHAKE)));
+
+		let sawChangeCipherSpec = false;
+		await this.readRecordsUntil(reader, async (record: any) => {
 			if (record.type === CONTENT_TYPE_ALERT) {
 				if (shouldIgnoreTlsAlert(record.fragment)) return;
 				throw new Error(`TLS Alert: ${record.fragment[1]}`);
 			}
-			if (record.type === CONTENT_TYPE_CHANGE_CIPHER_SPEC) return void (sawChangeCipherSpec = !0);
+			if (record.type === CONTENT_TYPE_CHANGE_CIPHER_SPEC) {
+				sawChangeCipherSpec = true;
+				return;
+			}
 			if (record.type !== CONTENT_TYPE_HANDSHAKE || !sawChangeCipherSpec) return;
 			const decrypted = await this.decryptTls12(record.fragment, CONTENT_TYPE_HANDSHAKE);
 			if (decrypted[0] !== HANDSHAKE_TYPE_FINISHED) return;
-			const verifyLength = readUint24(decrypted, 1),
-				verifyData = decrypted.slice(4, 4 + verifyLength),
-				expectedVerifyData = await tls12Prf(this.masterSecret, "server finished", await digestBytes(hashName, this.transcript()), 12, hashName);
+			const verifyLength = readUint24(decrypted, 1);
+			const verifyData = decrypted.slice(4, 4 + verifyLength);
+			const expectedVerifyData = await tls12Prf(this.masterSecret, "server finished", await digestBytes(hashName, this.transcript()), 12, hashName);
 			if (!constantTimeEqual(verifyData, expectedVerifyData)) throw new Error("TLS 1.2 server Finished verify failed");
-			return 1
-		}), "Connection closed waiting for TLS 1.2 Finished")
+			return true;
+		}, "Connection closed waiting for TLS 1.2 Finished");
 	}
 	async handshakeTls13(reader: any, writer: any, serverHello: any) {
 		const groupName = GROUPS_BY_ID.get(serverHello.keyShare?.group);
 		if (!groupName || !serverHello.keyShare?.key?.length) throw new Error("Missing TLS 1.3 key_share");
-		const hashName = this.cipherConfig.hash,
-			hashLen = hashByteLength(hashName),
-			keyLen = this.cipherConfig.keyLen,
-			ivLen = this.cipherConfig.ivLen,
-			sharedSecret = await deriveSharedSecret(this.ecdhKeyPair.privateKey, serverHello.keyShare.key, groupName),
-			earlySecret = await hkdfExtract(hashName, null, new Uint8Array(hashLen)),
-			derivedSecret = await hkdfExpandLabel(hashName, earlySecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen);
+
+		const hashName = this.cipherConfig.hash;
+		const hashLen = hashByteLength(hashName);
+		const keyLen = this.cipherConfig.keyLen;
+		const ivLen = this.cipherConfig.ivLen;
+		const sharedSecret = await deriveSharedSecret(this.ecdhKeyPair!.privateKey, serverHello.keyShare.key, groupName);
+		const earlySecret = await hkdfExtract(hashName, null, new Uint8Array(hashLen));
+		const derivedSecret = await hkdfExpandLabel(hashName, earlySecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen);
 		this.handshakeSecret = await hkdfExtract(hashName, derivedSecret, sharedSecret);
-		const transcriptHash = await digestBytes(hashName, this.transcript()),
-			clientHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "c hs traffic", transcriptHash, hashLen),
-			serverHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "s hs traffic", transcriptHash, hashLen);
-		[this.clientHandshakeKey, this.clientHandshakeIv] = await deriveTrafficKeys(hashName, clientHandshakeTrafficSecret, keyLen, ivLen), [this.serverHandshakeKey, this.serverHandshakeIv] = await deriveTrafficKeys(hashName, serverHandshakeTrafficSecret, keyLen, ivLen);
-		if (!this.cipherConfig.chacha) [this.clientHandshakeCryptoKey, this.serverHandshakeCryptoKey] = await Promise.all([importAesGcmKey(this.clientHandshakeKey, ["encrypt"]), importAesGcmKey(this.serverHandshakeKey, ["decrypt"])]);
+
+		const transcriptHash = await digestBytes(hashName, this.transcript());
+		const clientHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "c hs traffic", transcriptHash, hashLen);
+		const serverHandshakeTrafficSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "s hs traffic", transcriptHash, hashLen);
+		[this.clientHandshakeKey, this.clientHandshakeIv] = await deriveTrafficKeys(hashName, clientHandshakeTrafficSecret, keyLen, ivLen);
+		[this.serverHandshakeKey, this.serverHandshakeIv] = await deriveTrafficKeys(hashName, serverHandshakeTrafficSecret, keyLen, ivLen);
+
+		if (!this.cipherConfig.chacha) {
+			[this.clientHandshakeCryptoKey, this.serverHandshakeCryptoKey] = await Promise.all([
+				importAesGcmKey(this.clientHandshakeKey, ["encrypt"]),
+				importAesGcmKey(this.serverHandshakeKey, ["decrypt"]),
+			]);
+		}
+
 		const serverFinishedKey = await hkdfExpandLabel(hashName, serverHandshakeTrafficSecret, "finished", EMPTY_BYTES, hashLen);
-		let serverFinishedReceived = !1;
-		let clientCertRequested = !1;
+		let serverFinishedReceived = false;
+		let clientCertRequested = false;
+
 		const handleHandshakeMessage = async (message: any) => {
 			switch (message.type) {
 				case HANDSHAKE_TYPE_ENCRYPTED_EXTENSIONS: {
 					const encryptedExtensions = parseEncryptedExtensions(message.body);
-					encryptedExtensions.alpn && (this.negotiatedAlpn = encryptedExtensions.alpn), this.recordHandshake(message.raw);
-					break
+					if (encryptedExtensions.alpn) this.negotiatedAlpn = encryptedExtensions.alpn;
+					this.recordHandshake(message.raw);
+					break;
 				}
 				case HANDSHAKE_TYPE_CERTIFICATE: {
 					const certificate = extractLeafCertificate(message.body);
 					if (!certificate) throw new Error("Missing TLS 1.3 certificate");
-					await this.acceptCertificate(certificate), this.recordHandshake(message.raw);
-					break
+					await this.acceptCertificate(certificate);
+					this.recordHandshake(message.raw);
+					break;
 				}
 				case HANDSHAKE_TYPE_CERTIFICATE_REQUEST:
-					this.recordHandshake(message.raw), clientCertRequested = !0;
+					this.recordHandshake(message.raw);
+					clientCertRequested = true;
 					break;
 				case HANDSHAKE_TYPE_CERTIFICATE_VERIFY:
 					this.recordHandshake(message.raw);
@@ -607,42 +725,64 @@ export class TlsClient {
 				case HANDSHAKE_TYPE_FINISHED: {
 					const expectedVerifyData = await hmac(hashName, serverFinishedKey, await digestBytes(hashName, this.transcript()));
 					if (!constantTimeEqual(expectedVerifyData, message.body)) throw new Error("TLS 1.3 server Finished verify failed");
-					this.recordHandshake(message.raw), serverFinishedReceived = !0;
-					break
+					this.recordHandshake(message.raw);
+					serverFinishedReceived = true;
+					break;
 				}
 				default:
-					this.recordHandshake(message.raw)
+					this.recordHandshake(message.raw);
 			}
 		};
-		await this.readRecordsUntil(reader, (async (record: any) => {
+
+		await this.readRecordsUntil(reader, async (record: any) => {
 			if (record.type === CONTENT_TYPE_CHANGE_CIPHER_SPEC || record.type === CONTENT_TYPE_HANDSHAKE) return;
 			if (record.type === CONTENT_TYPE_ALERT) {
 				if (shouldIgnoreTlsAlert(record.fragment)) return;
 				throw new Error(`TLS Alert: ${record.fragment[1]}`);
 			}
 			if (record.type !== CONTENT_TYPE_APPLICATION_DATA) return;
-			const decrypted = await this.decryptTls13Handshake(record.fragment),
-				innerType = decrypted[decrypted.length - 1],
-				plaintext = decrypted.slice(0, -1);
+			const decrypted = await this.decryptTls13Handshake(record.fragment);
+			const innerType = decrypted[decrypted.length - 1];
+			const plaintext = decrypted.slice(0, -1);
 			if (innerType === CONTENT_TYPE_HANDSHAKE) {
 				this.handshakeParser.feed(plaintext);
-				for (let message; message = this.handshakeParser.next();)
-					if (await handleHandshakeMessage(message), serverFinishedReceived) return 1
+				let message;
+				while ((message = this.handshakeParser.next())) {
+					await handleHandshakeMessage(message);
+					if (serverFinishedReceived) return true;
+				}
 			}
-		}), "Connection closed during TLS 1.3 handshake");
-		const applicationTranscriptHash = await digestBytes(hashName, this.transcript()),
-			masterDerivedSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen),
-			masterSecret = await hkdfExtract(hashName, masterDerivedSecret, new Uint8Array(hashLen)),
-			clientAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "c ap traffic", applicationTranscriptHash, hashLen),
-			serverAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "s ap traffic", applicationTranscriptHash, hashLen);
-		[this.clientAppKey, this.clientAppIv] = await deriveTrafficKeys(hashName, clientAppTrafficSecret, keyLen, ivLen), [this.serverAppKey, this.serverAppIv] = await deriveTrafficKeys(hashName, serverAppTrafficSecret, keyLen, ivLen);
-		if (!this.cipherConfig.chacha) [this.clientAppCryptoKey, this.serverAppCryptoKey] = await Promise.all([importAesGcmKey(this.clientAppKey, ["encrypt"]), importAesGcmKey(this.serverAppKey, ["decrypt"])]);
+		}, "Connection closed during TLS 1.3 handshake");
+
+		const applicationTranscriptHash = await digestBytes(hashName, this.transcript());
+		const masterDerivedSecret = await hkdfExpandLabel(hashName, this.handshakeSecret, "derived", await digestBytes(hashName, EMPTY_BYTES), hashLen);
+		const masterSecret = await hkdfExtract(hashName, masterDerivedSecret, new Uint8Array(hashLen));
+		const clientAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "c ap traffic", applicationTranscriptHash, hashLen);
+		const serverAppTrafficSecret = await hkdfExpandLabel(hashName, masterSecret, "s ap traffic", applicationTranscriptHash, hashLen);
+		[this.clientAppKey, this.clientAppIv] = await deriveTrafficKeys(hashName, clientAppTrafficSecret, keyLen, ivLen);
+		[this.serverAppKey, this.serverAppIv] = await deriveTrafficKeys(hashName, serverAppTrafficSecret, keyLen, ivLen);
+
+		if (!this.cipherConfig.chacha) {
+			[this.clientAppCryptoKey, this.serverAppCryptoKey] = await Promise.all([
+				importAesGcmKey(this.clientAppKey, ["encrypt"]),
+				importAesGcmKey(this.serverAppKey, ["decrypt"]),
+			]);
+		}
+
 		let clientFlightHandshake = EMPTY_BYTES;
-		if (clientCertRequested) clientFlightHandshake = buildHandshakeMessage(HANDSHAKE_TYPE_CERTIFICATE, tlsBytes(0, 0, 0, 0)), this.recordHandshake(clientFlightHandshake);
-		const clientFinishedKey = await hkdfExpandLabel(hashName, clientHandshakeTrafficSecret, "finished", EMPTY_BYTES, hashLen),
-			clientFinishedVerifyData = await hmac(hashName, clientFinishedKey, await digestBytes(hashName, this.transcript())),
-			clientFinishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientFinishedVerifyData);
-		this.recordHandshake(clientFinishedMessage), await writer.write(buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, await this.encryptTls13Handshake(concatBytes(clientFlightHandshake, clientFinishedMessage, [CONTENT_TYPE_HANDSHAKE])))), this.clientSeqNum = 0n, this.serverSeqNum = 0n
+		if (clientCertRequested) {
+			clientFlightHandshake = buildHandshakeMessage(HANDSHAKE_TYPE_CERTIFICATE, tlsBytes(0, 0, 0, 0));
+			this.recordHandshake(clientFlightHandshake);
+		}
+		const clientFinishedKey = await hkdfExpandLabel(hashName, clientHandshakeTrafficSecret, "finished", EMPTY_BYTES, hashLen);
+		const clientFinishedVerifyData = await hmac(hashName, clientFinishedKey, await digestBytes(hashName, this.transcript()));
+		const clientFinishedMessage = buildHandshakeMessage(HANDSHAKE_TYPE_FINISHED, clientFinishedVerifyData);
+		this.recordHandshake(clientFinishedMessage);
+		await writer.write(
+			buildTlsRecord(CONTENT_TYPE_APPLICATION_DATA, await this.encryptTls13Handshake(concatBytes(clientFlightHandshake, clientFinishedMessage, [CONTENT_TYPE_HANDSHAKE]))),
+		);
+		this.clientSeqNum = 0n;
+		this.serverSeqNum = 0n;
 	}
 	async encryptTls12(plaintext: any, contentType: any) {
 		const sequenceNumber = this.clientSeqNum++,
@@ -724,9 +864,9 @@ export class TlsClient {
 		}
 	}
 	async read() {
-		for (; ;) {
+		while (true) {
 			let record;
-			for (; record = this.recordParser.next();) {
+			while ((record = this.recordParser.next())) {
 				if (record.type === CONTENT_TYPE_ALERT) {
 					if (record.fragment[1] === ALERT_CLOSE_NOTIFY) return null;
 					throw new Error(`TLS Alert: ${record.fragment[1]}`)

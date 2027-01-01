@@ -33,7 +33,12 @@ export const handleTgProxyRequest = (() => {
 
 	function base64UrlEncode(v: any) {
 		const b = v instanceof Uint8Array ? v : new Uint8Array(v);
-		return btoa(String.fromCharCode(...b)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+		let binary = "";
+		const chunkSize = 0x8000;
+		for (let i = 0; i < b.byteLength; i += chunkSize) {
+			binary += String.fromCharCode(...b.subarray(i, Math.min(i + chunkSize, b.byteLength)));
+		}
+		return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 	}
 
 	const base64UrlDecode = (v: any) => {
@@ -143,13 +148,21 @@ export const handleTgProxyRequest = (() => {
 		return host;
 	}
 
+	const HMAC_KEY_CACHE_MAX = 64;
 	const importHmacKey = (raw: any, id: any) => {
 		let key = hmacKeyCache.get(id);
 		if (!key) {
+			if (hmacKeyCache.size >= HMAC_KEY_CACHE_MAX) hmacKeyCache.clear();
 			key = webCrypto.subtle.importKey("raw", toBytes(raw), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
 			hmacKeyCache.set(id, key);
 		}
 		return key;
+	};
+
+	const pruneExpiredLeases = (now: number) => {
+		for (const [key, candidate] of sessionLeases) {
+			if (candidate.expires <= now && !candidate.active.size) sessionLeases.delete(key);
+		}
 	};
 
 	const hmac = async (key: any, v: any) => new Uint8Array(await webCrypto.subtle.sign("HMAC", await key, toBytes(v)));
@@ -454,7 +467,7 @@ export const handleTgProxyRequest = (() => {
 			if (b.byteLength) tail = tail.byteLength ? concatBytes(tail, b) : b;
 			const pkts = [];
 			let o = 0;
-			for (; ;) {
+			while (true) {
 				const avail = tail.byteLength - o;
 				let hLen;
 				let pLen;
@@ -876,8 +889,12 @@ if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort
 			const auth = /^Bearer ([^\s]+)$/.exec(headers.get("Authorization") || "")?.[1] ?? null;
 			if (method === "DELETE") {
 				if (!auth || !(await verifyToken(auth, cfg.boot, "session"))) return respond();
+				pruneExpiredLeases(Date.now());
 				let lease = sessionLeases.get(auth);
-				if (!lease) sessionLeases.set(auth, lease = createLease(auth));
+				if (!lease) {
+					if (sessionLeases.size >= 4096) return respond(null, 503);
+					sessionLeases.set(auth, lease = createLease(auth));
+				}
 				lease.deleted = true;
 				return respond(null, 204);
 			}
@@ -921,10 +938,7 @@ if(!init&&aNonce&&android&&typeof android.postMessage==='function'){ const aPort
 			return respond();
 		}
 
-		const now = Date.now();
-		for (const [key, candidate] of sessionLeases) {
-			if (candidate.expires <= now && !candidate.active.size) sessionLeases.delete(key);
-		}
+		pruneExpiredLeases(Date.now());
 		let lease = sessionLeases.get(token);
 		if (!lease) {
 			if (sessionLeases.size >= 4096) return respond(null, 503);

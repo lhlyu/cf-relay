@@ -25,17 +25,20 @@ export const SIGNATURE_TOKENS = [
 export const AGGREGATE_SUB_UA =
   "v2rayN/edge" + "tunnel (https://github.com/" + SIGNATURE_TOKENS[1] + "/edge" + "tunnel)";
 
+export const DEFAULT_SOCKS5_WHITELIST: readonly string[] = [
+  "*tapecontent.net",
+  "*cloudatacdn.com",
+  "*loadshare.org",
+  "*cdn-centaurus.com",
+  "scholar.google.com",
+];
+
 export const runtimeState: RuntimeState = {
-  configJson: undefined,
+  cachedSocks5WhitelistKey: null,
   cachedSocks5Whitelist: null,
+  cachedSocks5WhitelistPatterns: null,
   debugLogging: false,
-  socks5Whitelist: [
-    "*tapecontent.net",
-    "*cloudatacdn.com",
-    "*loadshare.org",
-    "*cdn-centaurus.com",
-    "scholar.google.com",
-  ],
+  socks5Whitelist: [...DEFAULT_SOCKS5_WHITELIST],
   tcpConcurrentDialCount: DEFAULT_TCP_CONCURRENT_DIAL,
   proxyConcurrentDialCount: DEFAULT_PROXY_CONCURRENT_DIAL,
   preloadRaceDial: false,

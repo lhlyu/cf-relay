@@ -1,7 +1,16 @@
-import { concatByteArrays, toUint8Array, parseTrojanFallbackAddress } from "../protocols/parsers.ts";
-import { getByteLength } from "../protocols/xhttp.ts";
+import { parseTrojanFallbackAddress } from "../protocols/parsers.ts";
 import { TlsClient, isIPHostname, stripIPv6Brackets } from "./tls-client.ts";
-import { base64SecretDecode, log } from "../utils/common.ts";
+import {
+	base64SecretDecode,
+	concatByteArrays,
+	findHttpHeaderEnd,
+	getByteLength,
+	getErrorMessage,
+	log,
+	TEXT_DECODER,
+	TEXT_ENCODER,
+	toUint8Array,
+} from "../utils/common.ts";
 
 export async function socks5Connect(targetHost: string, targetPort: number, initialData: any, tcpConnect: any, parsedSocks5: any) {
 	const { username, password, hostname, port } = parsedSocks5 || {};
@@ -15,14 +24,14 @@ export async function socks5Connect(targetHost: string, targetPort: number, init
 		const selectedMethod = new Uint8Array(response.value)[1];
 		if (selectedMethod === 0x02) {
 			if (!username || !password) throw new Error('S5 requires authentication');
-			const userBytes = new TextEncoder().encode(username), passBytes = new TextEncoder().encode(password);
+			const userBytes = TEXT_ENCODER.encode(username), passBytes = TEXT_ENCODER.encode(password);
 			const authPacket = new Uint8Array([0x01, userBytes.length, ...userBytes, passBytes.length, ...passBytes]);
 			await writer.write(authPacket);
 			response = await reader.read();
 			if (response.done || new Uint8Array(response.value)[1] !== 0x00) throw new Error('S5 authentication failed');
 		} else if (selectedMethod !== 0x00) throw new Error(`S5 unsupported auth method: ${selectedMethod}`);
 
-		const hostBytes = new TextEncoder().encode(targetHost);
+		const hostBytes = TEXT_ENCODER.encode(targetHost);
 		const connectPacket = new Uint8Array([0x05, 0x01, 0x00, 0x03, hostBytes.length, ...hostBytes, targetPort >> 8, targetPort & 0xff]);
 		await writer.write(connectPacket);
 		response = await reader.read();
@@ -45,28 +54,25 @@ export async function httpConnect(targetHost: string, targetPort: number, initia
 		? tcpConnect({ hostname, port }, { secureTransport: 'on', allowHalfOpen: false })
 		: tcpConnect({ hostname, port });
 	const writer = socket.writable.getWriter(), reader = socket.readable.getReader();
-	const encoder = new TextEncoder();
-	const decoder = new TextDecoder();
 	try {
 		if (useHttpsProxy) await socket.opened;
 
 		const auth = username && password ? `Proxy-Authorization: Basic ${btoa(`${username}:${password}`)}\r\n` : '';
 		const request = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth}User-Agent: Mozilla/5.0\r\nConnection: keep-alive\r\n\r\n`;
-		await writer.write(encoder.encode(request));
+		await writer.write(TEXT_ENCODER.encode(request));
 		writer.releaseLock();
 
 		let responseBuffer = new Uint8Array(0), headerEndIndex = -1, bytesRead = 0;
 		while (headerEndIndex === -1 && bytesRead < 8192) {
 			const { done, value } = await reader.read();
 			if (done || !value) throw new Error(`${useHttpsProxy ? 'HTTPS' : 'HTTP'} 代理在返回 CONNECT 响应前关闭连接`);
-			responseBuffer = new Uint8Array([...responseBuffer, ...value]);
+			responseBuffer = concatByteArrays(responseBuffer, value);
 			bytesRead = responseBuffer.length;
-			const crlfcrlf = responseBuffer.findIndex((_, i) => i < responseBuffer.length - 3 && responseBuffer[i] === 0x0d && responseBuffer[i + 1] === 0x0a && responseBuffer[i + 2] === 0x0d && responseBuffer[i + 3] === 0x0a);
-			if (crlfcrlf !== -1) headerEndIndex = crlfcrlf + 4;
+			headerEndIndex = findHttpHeaderEnd(responseBuffer);
 		}
 
 		if (headerEndIndex === -1) throw new Error('代理 CONNECT 响应头过长或无效');
-		const statusMatch = decoder.decode(responseBuffer.slice(0, headerEndIndex)).split('\r\n')[0].match(/HTTP\/\d\.\d\s+(\d+)/);
+		const statusMatch = TEXT_DECODER.decode(responseBuffer.subarray(0, headerEndIndex)).split('\r\n')[0].match(/HTTP\/\d\.\d\s+(\d+)/);
 		const statusCode = statusMatch ? parseInt(statusMatch[1], 10) : NaN;
 		if (!Number.isFinite(statusCode) || statusCode < 200 || statusCode >= 300) throw new Error(`Connection failed: HTTP ${statusCode}`);
 
@@ -99,8 +105,6 @@ export async function httpConnect(targetHost: string, targetPort: number, initia
 
 export async function httpsConnect(targetHost: string, targetPort: number, initialData: any, tcpConnect: any, parsedSocks5: any) {
 	const { username, password, hostname, port } = parsedSocks5 || {};
-	const encoder = new TextEncoder();
-	const decoder = new TextDecoder();
 	let tlsSocket: any = null;
 	const tlsServerName = isIPHostname(hostname) ? '' : stripIPv6Brackets(hostname);
 	const openHttpsProxyTls = async (allowChacha = false) => {
@@ -120,14 +124,15 @@ export async function httpsConnect(targetHost: string, targetPort: number, initi
 		try {
 			tlsSocket = await openHttpsProxyTls(false);
 		} catch (error) {
-			if (!/cipher|handshake|TLS Alert|ServerHello|Finished|Unsupported|Missing TLS/i.test(error?.message || `${error || ''}`)) throw error;
-			log(`[HTTPS代理] AES-GCM TLS 握手失败，回退 ChaCha20 兼容模式: ${error?.message || error}`);
+			const errMsg = getErrorMessage(error);
+			if (!/cipher|handshake|TLS Alert|ServerHello|Finished|Unsupported|Missing TLS/i.test(errMsg)) throw error;
+			log(`[HTTPS代理] AES-GCM TLS 握手失败，回退 ChaCha20 兼容模式: ${errMsg}`);
 			tlsSocket = await openHttpsProxyTls(true);
 		}
 
 		const auth = username && password ? `Proxy-Authorization: Basic ${btoa(`${username}:${password}`)}\r\n` : '';
 		const request = `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\n${auth}User-Agent: Mozilla/5.0\r\nConnection: keep-alive\r\n\r\n`;
-		await tlsSocket.write(encoder.encode(request));
+		await tlsSocket.write(TEXT_ENCODER.encode(request));
 
 		let responseBuffer = new Uint8Array(0), headerEndIndex = -1, bytesRead = 0;
 		while (headerEndIndex === -1 && bytesRead < 8192) {
@@ -135,12 +140,11 @@ export async function httpsConnect(targetHost: string, targetPort: number, initi
 			if (!value) throw new Error('HTTPS 代理在返回 CONNECT 响应前关闭连接');
 			responseBuffer = concatByteArrays(responseBuffer, value);
 			bytesRead = responseBuffer.length;
-			const crlfcrlf = responseBuffer.findIndex((_, i) => i < responseBuffer.length - 3 && responseBuffer[i] === 0x0d && responseBuffer[i + 1] === 0x0a && responseBuffer[i + 2] === 0x0d && responseBuffer[i + 3] === 0x0a);
-			if (crlfcrlf !== -1) headerEndIndex = crlfcrlf + 4;
+			headerEndIndex = findHttpHeaderEnd(responseBuffer);
 		}
 
 		if (headerEndIndex === -1) throw new Error('HTTPS 代理 CONNECT 响应头过长或无效');
-		const statusMatch = decoder.decode(responseBuffer.slice(0, headerEndIndex)).split('\r\n')[0].match(/HTTP\/\d\.\d\s+(\d+)/);
+		const statusMatch = TEXT_DECODER.decode(responseBuffer.subarray(0, headerEndIndex)).split('\r\n')[0].match(/HTTP\/\d\.\d\s+(\d+)/);
 		const statusCode = statusMatch ? parseInt(statusMatch[1], 10) : NaN;
 		if (!Number.isFinite(statusCode) || statusCode < 200 || statusCode >= 300) throw new Error(`Connection failed: HTTP ${statusCode}`);
 
@@ -199,22 +203,56 @@ export async function httpsConnect(targetHost: string, targetPort: number, initi
 }
 
 export function createRequestTcpConnector(request: any): (options: any, init?: any) => any {
-	const reqObj = /** @type {any} */ (request);
-	const fetcher = reqObj?.fetcher;
-	if (!fetcher || typeof fetcher.connect !== 'function') throw new Error('request.fetcher.connect unavailable');
-	return (options, init) => init === undefined ? fetcher.connect(options) : fetcher.connect(options, init);
+	const fetcher = (request as { fetcher?: { connect?: (options: any, init?: any) => any } })?.fetcher;
+	if (!fetcher || typeof fetcher.connect !== "function") throw new Error("request.fetcher.connect unavailable");
+	const connectFn = fetcher.connect.bind(fetcher);
+	return (options, init) => (init === undefined ? connectFn(options) : connectFn(options, init));
 }
 
-export async function resolveProxyContext(url: URL, uuid: any, defaultProxyIp = '', defaultProxyFallback = true) {
+const QUERY_PROXY_MODES: readonly string[] = ["socks5", "http", "https", "turn", "sstp"];
+
+function detectQueryProxyMode(searchParams: URLSearchParams): string | null {
+	for (const mode of QUERY_PROXY_MODES) {
+		if (searchParams.get(mode)) return mode;
+	}
+	return null;
+}
+
+function normalizePathProxyKind(rawKind: string): string {
+	const kind = rawKind.toLowerCase();
+	if (kind.includes("sstp")) return "sstp";
+	if (kind.includes("turn")) return "turn";
+	if (kind.includes("https")) return "https";
+	if (kind.includes("http")) return "http";
+	return "socks5";
+}
+
+export async function resolveProxyContext(url: URL, uuid: any, defaultProxyIp = "", defaultProxyFallback = true) {
 	const { searchParams } = url;
 	const pathname = decodeURIComponent(url.pathname);
 	const pathLower = pathname.toLowerCase();
-	let proxyIpValue = defaultProxyIp, socks5ProxyMode: any = null, enableGlobalSocks5 = false, socks5AccountRaw = '', parsedSocks5Address: any = {}, enableProxyFallback = defaultProxyFallback;
-	const proxyCtx: any = { trojanFallbackAddress: null, proxyIp: proxyIpValue, proxyType: null, proxyAccount: '', proxyGlobal: false, proxyParams: {}, proxyFallback: enableProxyFallback };
+
+	let proxyIpValue = defaultProxyIp;
+	let socks5ProxyMode: string | null = null;
+	let enableGlobalSocks5 = false;
+	let socks5AccountRaw: string | null = "";
+	let parsedSocks5Address: Record<string, any> = {};
+	let enableProxyFallback = defaultProxyFallback;
+
+	const proxyCtx: any = {
+		trojanFallbackAddress: null,
+		proxyIp: proxyIpValue,
+		proxyType: null,
+		proxyAccount: "",
+		proxyGlobal: false,
+		proxyParams: {},
+		proxyFallback: enableProxyFallback,
+	};
+
 	const saveProxySnapshot = () => {
 		proxyCtx.proxyIp = proxyIpValue;
 		proxyCtx.proxyType = socks5ProxyMode;
-		proxyCtx.proxyAccount = socks5AccountRaw;
+		proxyCtx.proxyAccount = socks5AccountRaw || "";
 		proxyCtx.proxyGlobal = enableGlobalSocks5;
 		proxyCtx.proxyParams = { ...parsedSocks5Address };
 		proxyCtx.proxyFallback = enableProxyFallback;
@@ -223,74 +261,75 @@ export async function resolveProxyContext(url: URL, uuid: any, defaultProxyIp = 
 	const chainProxyPathMatch = pathname.match(/\/video\/(.+)$/i);
 	if (chainProxyPathMatch) {
 		try {
-			const chainProxyPlaintext = base64SecretDecode(chainProxyPathMatch[1].replace(/\/+$/, ''), uuid);
+			const chainProxyPlaintext = base64SecretDecode(chainProxyPathMatch[1].replace(/\/+$/, ""), uuid);
 			const { type, ...chainProxyAddr } = JSON.parse(chainProxyPlaintext);
-			if (!type || !PROXY_DEFAULT_PORTS[String(type).toLowerCase()]) throw new Error('链式代理类型无效');
-			if (!chainProxyAddr.hostname || !chainProxyAddr.port) throw new Error('链式代理地址缺少 hostname 或 port');
-			socks5AccountRaw = '';
-			proxyIpValue = '链式代理';
+			const normalizedType = String(type || "").toLowerCase();
+			if (!normalizedType || !PROXY_DEFAULT_PORTS[normalizedType]) throw new Error("链式代理类型无效");
+			if (!chainProxyAddr.hostname || !chainProxyAddr.port) throw new Error("链式代理地址缺少 hostname 或 port");
+
+			const parsedPort = Number(chainProxyAddr.port);
+			if (Number.isNaN(parsedPort)) throw new Error("链式代理端口无效");
+
+			socks5AccountRaw = "";
+			proxyIpValue = "链式代理";
 			enableProxyFallback = false;
 			enableGlobalSocks5 = true;
-			socks5ProxyMode = String(type).toLowerCase();
+			socks5ProxyMode = normalizedType;
 			parsedSocks5Address = {
 				username: chainProxyAddr.username,
 				password: chainProxyAddr.password,
 				hostname: chainProxyAddr.hostname,
-				port: Number(chainProxyAddr.port)
+				port: parsedPort,
 			};
-			if (isNaN(parsedSocks5Address.port)) throw new Error('链式代理端口无效');
 			saveProxySnapshot();
 			return proxyCtx;
 		} catch (err) {
-			console.error('解析链式代理参数失败:', err.message);
+			console.error("解析链式代理参数失败:", getErrorMessage(err));
 		}
 	}
 
-	socks5AccountRaw = searchParams.get('socks5') || searchParams.get('http') || searchParams.get('https') || searchParams.get('turn') || searchParams.get('sstp') || null;
-	enableGlobalSocks5 = searchParams.has('globalproxy');
-	if (searchParams.get('socks5')) socks5ProxyMode = 'socks5';
-	else if (searchParams.get('http')) socks5ProxyMode = 'http';
-	else if (searchParams.get('https')) socks5ProxyMode = 'https';
-	else if (searchParams.get('turn')) socks5ProxyMode = 'turn';
-	else if (searchParams.get('sstp')) socks5ProxyMode = 'sstp';
+	const queryMode = detectQueryProxyMode(searchParams);
+	socks5ProxyMode = queryMode;
+	socks5AccountRaw = queryMode ? searchParams.get(queryMode) : null;
+	enableGlobalSocks5 = searchParams.has("globalproxy");
 
-	const parseProxyUrl = (paramValue: any, forceGlobal = true) => {
-		const matched = /^(socks5|http|https|turn|sstp):\/\/(.+)$/i.exec(paramValue || '');
+	const parseProxyUrl = (paramValue: string, forceGlobal = true) => {
+		const matched = /^(socks5|http|https|turn|sstp):\/\/(.+)$/i.exec(paramValue || "");
 		if (!matched) return false;
 		socks5ProxyMode = matched[1].toLowerCase();
-		socks5AccountRaw = matched[2].split('/')[0];
+		socks5AccountRaw = matched[2].split("/")[0];
 		if (forceGlobal) enableGlobalSocks5 = true;
 		return true;
 	};
 
-	const setProxyIp = (paramValue: any) => {
+	const setProxyIp = (paramValue: string) => {
 		proxyIpValue = paramValue;
 		socks5ProxyMode = null;
 		enableProxyFallback = false;
 	};
 
-	const extractPathParam = (paramValue: any) => {
-		if (!paramValue.includes('://')) {
-			const slashIndex = paramValue.indexOf('/');
+	const extractPathParam = (paramValue: string) => {
+		if (!paramValue.includes("://")) {
+			const slashIndex = paramValue.indexOf("/");
 			return slashIndex > 0 ? paramValue.slice(0, slashIndex) : paramValue;
 		}
-		const schemeParts = paramValue.split('://');
+		const schemeParts = paramValue.split("://");
 		if (schemeParts.length !== 2) return paramValue;
-		const slashIndex = schemeParts[1].indexOf('/');
+		const slashIndex = schemeParts[1].indexOf("/");
 		return slashIndex > 0 ? `${schemeParts[0]}://${schemeParts[1].slice(0, slashIndex)}` : paramValue;
 	};
 
-	const trojanPathMatch = new RegExp('\\/' + 'tr' + 'ojan' + '=([^?#\\s]+)', 'i').exec(pathname);
+	const trojanPathMatch = new RegExp("\\/" + "tr" + "ojan" + "=([^?#\\s]+)", "i").exec(pathname);
 	if (trojanPathMatch) {
 		try {
-			proxyCtx.trojanFallbackAddress = parseTrojanFallbackAddress(trojanPathMatch[1].replace(/\/+$/, ''));
+			proxyCtx.trojanFallbackAddress = parseTrojanFallbackAddress(trojanPathMatch[1].replace(/\/+$/, ""));
 		} catch (err) {
-			console.error('解析木马反代地址失败:', err.message);
+			console.error("解析木马反代地址失败:", getErrorMessage(err));
 			proxyCtx.trojanFallbackAddress = null;
 		}
 	}
 
-	const queryProxyIp = searchParams.get('proxyip');
+	const queryProxyIp = searchParams.get("proxyip");
 	if (queryProxyIp !== null) {
 		if (!parseProxyUrl(queryProxyIp)) {
 			setProxyIp(queryProxyIp);
@@ -298,19 +337,22 @@ export async function resolveProxyContext(url: URL, uuid: any, defaultProxyIp = 
 			return proxyCtx;
 		}
 	} else {
-		let matched = /\/(socks5?|http|https|turn|sstp):\/?\/?([^/?#\s]+)/i.exec(pathname);
-		if (matched) {
-			const proxyKind = matched[1].toLowerCase();
-			socks5ProxyMode = proxyKind === 'sock' || proxyKind === 'socks' ? 'socks5' : proxyKind;
-			socks5AccountRaw = matched[2].split('/')[0];
+		const schemeMatch = /\/(socks5?|http|https|turn|sstp):\/?\/?([^/?#\s]+)/i.exec(pathname);
+		const kvMatch = !schemeMatch ? /\/(g?s5|socks5|g?http|g?https|g?turn|g?sstp)=([^/?#\s]+)/i.exec(pathname) : null;
+		const proxyIpMatch = !schemeMatch && !kvMatch ? /\/(proxyip[.=]|pyip=|ip=)([^?#\s]+)/.exec(pathLower) : null;
+
+		if (schemeMatch) {
+			const proxyKind = schemeMatch[1].toLowerCase();
+			socks5ProxyMode = proxyKind === "sock" || proxyKind === "socks" ? "socks5" : proxyKind;
+			socks5AccountRaw = schemeMatch[2].split("/")[0];
 			enableGlobalSocks5 = true;
-		} else if ((matched = /\/(g?s5|socks5|g?http|g?https|g?turn|g?sstp)=([^/?#\s]+)/i.exec(pathname))) {
-			const proxyKind = matched[1].toLowerCase();
-			socks5AccountRaw = matched[2].split('/')[0];
-			socks5ProxyMode = proxyKind.includes('sstp') ? 'sstp' : (proxyKind.includes('turn') ? 'turn' : (proxyKind.includes('https') ? 'https' : (proxyKind.includes('http') ? 'http' : 'socks5')));
-			if (proxyKind.startsWith('g')) enableGlobalSocks5 = true;
-		} else if ((matched = /\/(proxyip[.=]|pyip=|ip=)([^?#\s]+)/.exec(pathLower))) {
-			const pathProxyValue = extractPathParam(matched[2]);
+		} else if (kvMatch) {
+			const proxyKind = kvMatch[1].toLowerCase();
+			socks5AccountRaw = kvMatch[2].split("/")[0];
+			socks5ProxyMode = normalizePathProxyKind(proxyKind);
+			if (proxyKind.startsWith("g")) enableGlobalSocks5 = true;
+		} else if (proxyIpMatch) {
+			const pathProxyValue = extractPathParam(proxyIpMatch[2]);
 			if (!parseProxyUrl(pathProxyValue)) {
 				setProxyIp(pathProxyValue);
 				saveProxySnapshot();
@@ -327,14 +369,9 @@ export async function resolveProxyContext(url: URL, uuid: any, defaultProxyIp = 
 
 	try {
 		parsedSocks5Address = parseSocks5Account(socks5AccountRaw, getDefaultProxyPort(socks5ProxyMode));
-		if (searchParams.get('socks5')) socks5ProxyMode = 'socks5';
-		else if (searchParams.get('http')) socks5ProxyMode = 'http';
-		else if (searchParams.get('https')) socks5ProxyMode = 'https';
-		else if (searchParams.get('turn')) socks5ProxyMode = 'turn';
-		else if (searchParams.get('sstp')) socks5ProxyMode = 'sstp';
-		else socks5ProxyMode = socks5ProxyMode || 'socks5';
+		socks5ProxyMode = detectQueryProxyMode(searchParams) || socks5ProxyMode || "socks5";
 	} catch (err) {
-		console.error('解析SOCKS5地址失败:', err.message);
+		console.error("解析SOCKS5地址失败:", getErrorMessage(err));
 		socks5ProxyMode = null;
 	}
 	saveProxySnapshot();

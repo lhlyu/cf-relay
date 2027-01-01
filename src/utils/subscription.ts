@@ -1,5 +1,49 @@
 import { EDT_VERSION_CODE, AGGREGATE_SUB_UA, SIGNATURE_TOKENS } from "../state.ts";
-import { normalizeToArray, randomizePath } from "./common.ts";
+import { getErrorMessage, normalizeToArray, randomizePath, TEXT_DECODER } from "./common.ts";
+
+const ASN_CARRIER_MAP: Readonly<Record<string, string>> = {
+	"4134": "ct",
+	"4809": "ct",
+	"4811": "ct",
+	"4812": "ct",
+	"4815": "ct",
+	"4837": "cu",
+	"4814": "cu",
+	"9929": "cu",
+	"17623": "cu",
+	"17816": "cu",
+	"9808": "cmcc",
+	"24400": "cmcc",
+	"56040": "cmcc",
+	"56041": "cmcc",
+	"56044": "cmcc",
+};
+
+const CARRIER_KEYWORD_PATTERNS: readonly { code: string; pattern: RegExp }[] = [
+	{ code: "ct", pattern: /chinanet|chinatelecom|china telecom|cn2|shtel/ },
+	{ code: "cmcc", pattern: /cmi|cmnet|chinamobile|china mobile|cmcc|mobile communications/ },
+	{ code: "cu", pattern: /china169|china unicom|chinaunicom|cucc|cncgroup|cuii|netcom/ },
+];
+
+const CARRIER_NAME_MAP: Readonly<Record<string, string>> = {
+	cmcc: "CF移动优选",
+	cu: "CF联通优选",
+	ct: "CF电信优选",
+	cf: "CF官方优选",
+};
+
+const CF_TLS_PORTS: readonly number[] = [443, 2053, 2083, 2087, 2096, 8443];
+const FALLBACK_CIDR_LIST: readonly string[] = ["104.16.0.0/13"];
+const CIDR_CACHE_TTL_MS = 10 * 60 * 1000;
+const cidrListCache = new Map<string, { list: string[]; expiresAt: number }>();
+
+function safeDecodeURIComponent(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
 
 export function patchClashSubscription(rawClashSubContent: string, configJson: any = {}) {
 	const uuid = configJson?.UUID || null;
@@ -218,6 +262,122 @@ export function patchClashSubscription(rawClashSubContent: string, configJson: a
 	return processedLines.join('\n');
 }
 
+const SINGBOX_DNS_ADDRESS_TYPE: Readonly<Record<string, string>> = {
+	"tcp:": "tcp",
+	"udp:": "udp",
+	"tls:": "tls",
+	"quic:": "quic",
+	"https:": "https",
+	"h3:": "h3",
+};
+
+const SINGBOX_RCODE_MAP: Readonly<Record<string, string>> = {
+	success: "NOERROR",
+	format_error: "FORMERR",
+	server_failure: "SERVFAIL",
+	name_error: "NXDOMAIN",
+	not_implemented: "NOTIMP",
+	refused: "REFUSED",
+};
+
+const SINGBOX_DNS_ROUTE_OPTION_FIELDS = new Set([
+	"outbound",
+	"server",
+	"action",
+	"strategy",
+	"disable_cache",
+	"rewrite_ttl",
+	"client_subnet",
+	"timeout",
+]);
+
+function parseSingboxDnsAddress(rawAddress: string): { parsedAddress: Record<string, any>; parsedRCode: string } {
+	const lowerAddress = rawAddress.toLowerCase();
+	if (lowerAddress === "fakeip") return { parsedAddress: { type: "fakeip" }, parsedRCode: "" };
+	if (lowerAddress === "local") return { parsedAddress: { type: "local" }, parsedRCode: "" };
+	if (lowerAddress.startsWith("rcode://")) {
+		return { parsedAddress: { type: "rcode" }, parsedRCode: rawAddress.slice("rcode://".length).toLowerCase() };
+	}
+	if (lowerAddress.startsWith("dhcp://")) {
+		const dhcpInterface = rawAddress.slice("dhcp://".length);
+		const parsedAddress = dhcpInterface && dhcpInterface.toLowerCase() !== "auto"
+			? { type: "dhcp", interface: dhcpInterface }
+			: { type: "dhcp" };
+		return { parsedAddress, parsedRCode: "" };
+	}
+
+	try {
+		const addressURL = new URL(rawAddress);
+		const type = SINGBOX_DNS_ADDRESS_TYPE[addressURL.protocol.toLowerCase()];
+		if (type) {
+			const rawHost = addressURL.hostname || "";
+			const parsedServer = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+			const parsedAddress: Record<string, any> = {
+				type,
+				server: parsedServer || addressURL.host || rawAddress,
+			};
+			if (addressURL.port) parsedAddress.server_port = Number(addressURL.port);
+			if ((type === "https" || type === "h3") && addressURL.pathname && addressURL.pathname !== "/dns-query") {
+				parsedAddress.path = addressURL.pathname;
+			}
+			return { parsedAddress, parsedRCode: "" };
+		}
+	} catch {}
+
+	return { parsedAddress: { type: "udp", server: rawAddress }, parsedRCode: "" };
+}
+
+function migrateSingboxTunInbound(inbound: any, toArray: (v: any) => any[], ensureRouteObject: () => any): void {
+	if (!inbound || typeof inbound !== "object" || inbound.type !== "tun") return;
+
+	const migrations = [
+		{ targetKey: "address", sourceKeys: ["inet4_address", "inet6_address"] },
+		{ targetKey: "route_address", sourceKeys: ["inet4_route_address", "inet6_route_address"] },
+		{ targetKey: "route_exclude_address", sourceKeys: ["inet4_route_exclude_address", "inet6_route_exclude_address"] },
+	];
+	for (const migration of migrations) {
+		const values = toArray(inbound[migration.targetKey]);
+		for (const sourceKey of migration.sourceKeys) values.push(...toArray(inbound[sourceKey]));
+		if (values.length) inbound[migration.targetKey] = [...new Set(values)];
+		for (const sourceKey of migration.sourceKeys) delete inbound[sourceKey];
+	}
+
+	if (inbound.tag) {
+		const addedRules: any[] = [];
+		if (inbound.domain_strategy) addedRules.push({ inbound: inbound.tag, action: "resolve", strategy: inbound.domain_strategy });
+		if (inbound.sniff) {
+			const sniffRule: Record<string, any> = { inbound: inbound.tag, action: "sniff" };
+			if (inbound.sniff_timeout) sniffRule.timeout = inbound.sniff_timeout;
+			addedRules.push(sniffRule);
+		}
+		if (addedRules.length) {
+			const route = ensureRouteObject();
+			route.rules = [...addedRules, ...toArray(route.rules)];
+		}
+	}
+
+	delete inbound.sniff;
+	delete inbound.sniff_timeout;
+	delete inbound.domain_strategy;
+}
+
+function patchSingboxOutboundsTls(
+	outbounds: any[] | undefined,
+	uuid: string | null,
+	fingerprint: string | null,
+	echEnabled: boolean,
+	echSni: string | null,
+): void {
+	if (!uuid || !Array.isArray(outbounds)) return;
+	for (const outbound of outbounds) {
+		const matched = (outbound?.uuid && outbound.uuid === uuid) || (outbound?.password && outbound.password === uuid);
+		if (!matched) continue;
+		if (!outbound.tls) outbound.tls = { enabled: true };
+		if (fingerprint) outbound.tls.utls = { enabled: true, fingerprint };
+		if (echEnabled) outbound.tls.ech = { enabled: true, query_server_name: echSni };
+	}
+}
+
 export async function patchSingboxSubscription(rawSingboxSubContent: string, configJson: any = {}) {
 	const uuid = configJson?.UUID || null;
 	const fingerprint = configJson?.Fingerprint || "chrome";
@@ -286,116 +446,61 @@ export async function patchSingboxSubscription(rawSingboxSubContent: string, con
 
 		if (Array.isArray(config.inbounds)) {
 			for (const inbound of config.inbounds) {
-				if (!inbound || typeof inbound !== 'object' || inbound.type !== 'tun') continue;
-				for (const migration of [
-					{ targetKey: 'address', sourceKeys: ['inet4_address', 'inet6_address'] },
-					{ targetKey: 'route_address', sourceKeys: ['inet4_route_address', 'inet6_route_address'] },
-					{ targetKey: 'route_exclude_address', sourceKeys: ['inet4_route_exclude_address', 'inet6_route_exclude_address'] }
-				]) {
-					const values = toArray(inbound[migration.targetKey]);
-					for (const sourceKey of migration.sourceKeys) values.push(...toArray(inbound[sourceKey]));
-					if (values.length) inbound[migration.targetKey] = [...new Set(values)];
-					for (const sourceKey of migration.sourceKeys) delete inbound[sourceKey];
-				}
-				if (inbound.tag) {
-					const addedRules = [];
-					if (inbound.domain_strategy) addedRules.push({ inbound: inbound.tag, action: 'resolve', strategy: inbound.domain_strategy });
-					if (inbound.sniff) {
-						const sniffRule: any = { inbound: inbound.tag, action: 'sniff' };
-						if (inbound.sniff_timeout) sniffRule.timeout = inbound.sniff_timeout;
-						addedRules.push(sniffRule);
-					}
-					if (addedRules.length) {
-						const route = ensureRouteObject();
-						route.rules = [...addedRules, ...toArray(route.rules)];
-					}
-				}
-				delete inbound.sniff;
-				delete inbound.sniff_timeout;
-				delete inbound.domain_strategy;
+				migrateSingboxTunInbound(inbound, toArray, ensureRouteObject);
 			}
 		}
 
-		if (config?.route && typeof config.route === 'object' && Array.isArray(config.route.rules)) {
+		if (config?.route && typeof config.route === "object" && Array.isArray(config.route.rules)) {
 			const patchRouteRule = (rule: any) => {
 				rule = migrateRuleSetField(rule);
-				if (rule?.type === 'logical' && Array.isArray(rule.rules)) rule.rules = rule.rules.map(patchRouteRule);
-				else if (rule && typeof rule === 'object' && !Array.isArray(rule) && rule.outbound && !rule.action) rule.action = 'route';
+				if (rule?.type === "logical" && Array.isArray(rule.rules)) rule.rules = rule.rules.map(patchRouteRule);
+				else if (rule && typeof rule === "object" && !Array.isArray(rule) && rule.outbound && !rule.action) rule.action = "route";
 				return rule;
 			};
 			config.route.rules = config.route.rules.map(patchRouteRule);
 		}
 
 		const dns = config?.dns;
-		if (dns && typeof dns === 'object') {
-			const legacyFakeIP = dns.fakeip && typeof dns.fakeip === 'object' ? dns.fakeip : null;
-			const rcodeServerMap = new Map();
-			const dnsAddressType: Record<string, string> = { 'tcp:': 'tcp', 'udp:': 'udp', 'tls:': 'tls', 'quic:': 'quic', 'https:': 'https', 'h3:': 'h3' };
-			const rcodeMap: Record<string, string> = { success: 'NOERROR', format_error: 'FORMERR', server_failure: 'SERVFAIL', name_error: 'NXDOMAIN', not_implemented: 'NOTIMP', refused: 'REFUSED' };
+		if (dns && typeof dns === "object") {
+			const legacyFakeIP = dns.fakeip && typeof dns.fakeip === "object" ? dns.fakeip : null;
+			const rcodeServerMap = new Map<string, string>();
 			let hasFakeIPServer = false;
 
 			if (Array.isArray(dns.servers)) {
-				const migratedServers = [];
+				const migratedServers: any[] = [];
 				for (const originalServer of dns.servers) {
-					if (!originalServer || typeof originalServer !== 'object' || Array.isArray(originalServer)) {
+					if (!originalServer || typeof originalServer !== "object" || Array.isArray(originalServer)) {
 						migratedServers.push(originalServer);
 						continue;
 					}
 
 					const server = { ...originalServer };
-					let parsedAddress = null, parsedRCode = '', rawAddress = typeof server.address === 'string' ? server.address.trim() : '';
-					if (rawAddress) {
-						const lowerAddress = rawAddress.toLowerCase();
-						if (lowerAddress === 'fakeip') parsedAddress = { type: 'fakeip' };
-						else if (lowerAddress === 'local') parsedAddress = { type: 'local' };
-						else if (lowerAddress.startsWith('rcode://')) {
-							parsedAddress = { type: 'rcode' };
-							parsedRCode = rawAddress.slice('rcode://'.length).toLowerCase();
-						}
-						else if (lowerAddress.startsWith('dhcp://')) {
-							const dhcpInterface = rawAddress.slice('dhcp://'.length);
-							parsedAddress = dhcpInterface && dhcpInterface.toLowerCase() !== 'auto' ? { type: 'dhcp', interface: dhcpInterface } : { type: 'dhcp' };
-						} else {
-							try {
-								const addressURL = new URL(rawAddress);
-								const type = dnsAddressType[addressURL.protocol.toLowerCase()];
-								if (type) {
-									const parsedServer = addressURL.hostname?.startsWith('[') && addressURL.hostname.endsWith(']') ? addressURL.hostname.slice(1, -1) : addressURL.hostname;
-									parsedAddress = {
-										type,
-										server: parsedServer || addressURL.host || rawAddress,
-										...(addressURL.port ? { server_port: Number(addressURL.port) } : {}),
-										...((type === 'https' || type === 'h3') && addressURL.pathname && addressURL.pathname !== '/dns-query' ? { path: addressURL.pathname } : {})
-									};
-								}
-							} catch (_) { }
-							if (!parsedAddress) parsedAddress = { type: 'udp', server: rawAddress };
-						}
-					}
+					const rawAddress = typeof server.address === "string" ? server.address.trim() : "";
+					const parsed = rawAddress ? parseSingboxDnsAddress(rawAddress) : null;
 
-					if (parsedAddress?.type === 'rcode') {
-						const rcode = rcodeMap[parsedRCode] || 'NOERROR';
-						if (typeof server.tag === 'string' && server.tag) {
+					if (parsed?.parsedAddress.type === "rcode") {
+						const rcode = SINGBOX_RCODE_MAP[parsed.parsedRCode] || "NOERROR";
+						if (typeof server.tag === "string" && server.tag) {
 							rcodeServerMap.set(server.tag, rcode);
-							rcodeServerMap.set(server.tag.startsWith('dns_') ? server.tag.slice(4) : `dns_${server.tag}`, rcode);
+							rcodeServerMap.set(server.tag.startsWith("dns_") ? server.tag.slice(4) : `dns_${server.tag}`, rcode);
 						}
 						continue;
 					}
 
-					if (parsedAddress) {
+					if (parsed) {
 						delete server.address;
-						Object.assign(server, parsedAddress);
+						Object.assign(server, parsed.parsedAddress);
 					}
 					if (server.address_resolver !== undefined && server.domain_resolver === undefined) server.domain_resolver = server.address_resolver;
 					if (server.address_strategy !== undefined && server.domain_strategy === undefined) server.domain_strategy = server.address_strategy;
 					delete server.address_resolver;
 					delete server.address_strategy;
-					if (server.detour === 'DIRECT') delete server.detour;
+					if (server.detour === "DIRECT") delete server.detour;
 
-					if (server.type === 'fakeip') {
+					if (server.type === "fakeip") {
 						hasFakeIPServer = true;
 						if (legacyFakeIP) {
-							for (const key of ['inet4_range', 'inet6_range']) {
+							for (const key of ["inet4_range", "inet6_range"]) {
 								if (legacyFakeIP[key] !== undefined && server[key] === undefined) server[key] = legacyFakeIP[key];
 							}
 						}
@@ -406,15 +511,15 @@ export async function patchSingboxSubscription(rawSingboxSubContent: string, con
 			}
 
 			if (legacyFakeIP && !hasFakeIPServer && legacyFakeIP.enabled !== false) {
-				const fakeIPServer: Record<string, any> = { type: 'fakeip', tag: 'fakeip' };
+				const fakeIPServer: Record<string, any> = { type: "fakeip", tag: "fakeip" };
 				for (const rule of Array.isArray(dns.rules) ? dns.rules : []) {
 					const serverTag = getDnsRuleServer(rule);
-					if (serverTag && serverTag.toLowerCase().includes('fakeip')) {
+					if (serverTag && serverTag.toLowerCase().includes("fakeip")) {
 						fakeIPServer.tag = serverTag;
 						break;
 					}
 				}
-				for (const key of ['inet4_range', 'inet6_range']) {
+				for (const key of ["inet4_range", "inet6_range"]) {
 					if (legacyFakeIP[key] !== undefined) fakeIPServer[key] = legacyFakeIP[key];
 				}
 				if (Array.isArray(dns.servers)) dns.servers.push(fakeIPServer);
@@ -422,18 +527,23 @@ export async function patchSingboxSubscription(rawSingboxSubContent: string, con
 			}
 
 			if (Array.isArray(dns.rules)) {
-				const migratedRules = [];
+				const migratedRules: any[] = [];
 				for (const rule of dns.rules) {
 					const serverTag = getDnsRuleServer(rule);
 					const outbound = toArray(rule?.outbound);
-					const dnsRouteOptionFields = new Set(['outbound', 'server', 'action', 'strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet', 'timeout']);
-					const isOutboundAnyDNSRule = rule && typeof rule === 'object' && !Array.isArray(rule) && rule.type !== 'logical'
-						&& serverTag && outbound.includes('any') && Object.keys(rule).every(key => dnsRouteOptionFields.has(key));
+					const isOutboundAnyDNSRule =
+						rule &&
+						typeof rule === "object" &&
+						!Array.isArray(rule) &&
+						rule.type !== "logical" &&
+						serverTag &&
+						outbound.includes("any") &&
+						Object.keys(rule).every((key) => SINGBOX_DNS_ROUTE_OPTION_FIELDS.has(key));
 					if (isOutboundAnyDNSRule) {
 						const route = ensureRouteObject();
 						if (route.default_domain_resolver === undefined) {
 							const resolver: Record<string, any> = { server: serverTag };
-							for (const key of ['strategy', 'disable_cache', 'rewrite_ttl', 'client_subnet', 'timeout']) {
+							for (const key of ["strategy", "disable_cache", "rewrite_ttl", "client_subnet", "timeout"]) {
 								if (rule[key] !== undefined) resolver[key] = rule[key];
 							}
 							route.default_domain_resolver = Object.keys(resolver).length === 1 ? resolver.server : resolver;
@@ -449,47 +559,23 @@ export async function patchSingboxSubscription(rawSingboxSubContent: string, con
 			delete dns.independent_cache;
 		}
 
-		if (config?.route && typeof config.route === 'object') {
+		if (config?.route && typeof config.route === "object") {
 			delete config.route.geoip;
 			delete config.route.geosite;
 		}
-		if (config?.ntp?.detour === 'DIRECT') delete config.ntp.detour;
+		if (config?.ntp?.detour === "DIRECT") delete config.ntp.detour;
 
 		if (Array.isArray(config.outbounds)) {
 			const outboundTags = new Set(config.outbounds.map((outbound: any) => outbound?.tag).filter(Boolean));
-			const refsReject = (value: any) => value === 'REJECT' || (value && typeof value === 'object' && (Array.isArray(value) ? value.some(refsReject) : Object.values(value).some(refsReject)));
-			if (!outboundTags.has('REJECT') && refsReject({ outbounds: config.outbounds, route: config.route })) config.outbounds.push({ type: 'block', tag: 'REJECT' });
+			const refsReject = (value: any): boolean =>
+				value === "REJECT" ||
+				(value && typeof value === "object" && (Array.isArray(value) ? value.some(refsReject) : Object.values(value).some(refsReject)));
+			if (!outboundTags.has("REJECT") && refsReject({ outbounds: config.outbounds, route: config.route })) {
+				config.outbounds.push({ type: "block", tag: "REJECT" });
+			}
 		}
 
-		// --- UUID 匹配节点的 TLS 热补丁 (utls & ech) ---
-		if (uuid) {
-			config.outbounds?.forEach((outbound: any) => {
-				// 仅处理包含 uuid 或 password 且匹配的节点
-				if ((outbound.uuid && outbound.uuid === uuid) || (outbound.password && outbound.password === uuid)) {
-					// 确保 tls 对象存在
-					if (!outbound.tls) {
-						outbound.tls = { enabled: true };
-					}
-
-					// 添加/更新 utls 配置
-					if (fingerprint) {
-						outbound.tls.utls = {
-							enabled: true,
-							fingerprint: fingerprint
-						};
-					}
-
-					// 如果提供了 ech_config，添加/更新 ech 配置
-					if (echEnabled) {
-						outbound.tls.ech = {
-							enabled: true,
-							query_server_name: ECH_SNI,// 等待 1.13.0+ 版本上线
-							//config: `-----BEGIN ECH CONFIGS-----\n${ech_config}\n-----END ECH CONFIGS-----`
-						};
-					}
-				}
-			});
-		}
+		patchSingboxOutboundsTls(config.outbounds, uuid, fingerprint, echEnabled, ECH_SNI);
 
 		return JSON.stringify(config, null, 2);
 	} catch (e) {
@@ -502,12 +588,17 @@ export function patchSurgeSubscription(content: any, url: any, configJson: any) 
 	const lineText = content.includes('\r\n') ? content.split('\r\n') : content.split('\n');
 	const fullNodePath = configJson.随机路径 ? randomizePath(configJson.完整节点路径) : configJson.完整节点路径;
 	let outputText = "";
-	for (let x of lineText) {
+	for (const x of lineText) {
 		if (x.includes('= tro' + 'jan,') && !x.includes('ws=true') && !x.includes('ws-path=')) {
-			const host = x.split("sni=")[1].split(",")[0];
+			const sniPart = x.split("sni=")[1];
+			if (!sniPart) {
+				outputText += x + '\n';
+				continue;
+			}
+			const host = sniPart.split(",")[0];
 			const modifiedContent = `sni=${host}, skip-cert-verify=${configJson.跳过证书验证}`;
 			const validContent = `sni=${host}, skip-cert-verify=${configJson.跳过证书验证}, ws=true, ws-path=${fullNodePath.replace(/,/g, '%2C')}, ws-headers=Host:"${host}"`;
-			outputText += x.replace(new RegExp(modifiedContent, 'g'), validContent).replace("[", "").replace("]", "") + '\n';
+			outputText += x.replaceAll(modifiedContent, validContent).replace("[", "").replace("]", "") + '\n';
 		} else {
 			outputText += x + '\n';
 		}
@@ -519,61 +610,57 @@ export function patchSurgeSubscription(content: any, url: any, configJson: any) 
 
 export function detectCarrier(request: any) {
 	const cf = request?.cf;
-	const asnCarrierMap: Record<string, string> = {
-		'4134': 'ct',
-		'4809': 'ct',
-		'4811': 'ct',
-		'4812': 'ct',
-		'4815': 'ct',
-		'4837': 'cu',
-		'4814': 'cu',
-		'9929': 'cu',
-		'17623': 'cu',
-		'17816': 'cu',
-		'9808': 'cmcc',
-		'24400': 'cmcc',
-		'56040': 'cmcc',
-		'56041': 'cmcc',
-		'56044': 'cmcc',
-	};
-	const carrierKeywordMap = [
-		{ code: 'ct', pattern: /chinanet|chinatelecom|china telecom|cn2|shtel/ },
-		{ code: 'cmcc', pattern: /cmi|cmnet|chinamobile|china mobile|cmcc|mobile communications/ },
-		{ code: 'cu', pattern: /china169|china unicom|chinaunicom|cucc|cncgroup|cuii|netcom/ },
-	];
 	if (String(cf?.country || '').toLowerCase() !== 'cn') return 'cf';
 	const orgName = String(cf?.asOrganization || '').toLowerCase();
-	const matchedCarrier = carrierKeywordMap.find(({ pattern }) => pattern.test(orgName))?.code;
-	return matchedCarrier || asnCarrierMap[String(cf?.asn || '')] || 'cf';
+	const matchedCarrier = CARRIER_KEYWORD_PATTERNS.find(({ pattern }) => pattern.test(orgName))?.code;
+	return matchedCarrier || ASN_CARRIER_MAP[String(cf?.asn || '')] || 'cf';
 }
 
 export async function generateRandomIps(request: any, count = 16, selectedPort = -1) {
 	const url = new URL(request.url);
 	const queryCarrier = String(url.searchParams.get('cnIspCode') || '').toLowerCase();
 	const carrierFileCode = ['ct', 'cu', 'cmcc', 'cf'].includes(queryCarrier) ? queryCarrier : detectCarrier(request);
-	const carrierNameMap: Record<string, string> = {
-		cmcc: 'CF移动优选',
-		cu: 'CF联通优选',
-		ct: 'CF电信优选',
-		cf: 'CF官方优选',
-	};
-	const cidr_url = carrierFileCode === 'cf' ? `https://raw.githubusercontent.com/${SIGNATURE_TOKENS[1]}/${SIGNATURE_TOKENS[1]}/main/CF-CIDR.txt` : `https://raw.githubusercontent.com/${SIGNATURE_TOKENS[1]}/${SIGNATURE_TOKENS[1]}/main/CF-CIDR/${carrierFileCode}.txt`;
-	const cfname = carrierNameMap[carrierFileCode] || 'CF官方优选';
-	const cfport = [443, 2053, 2083, 2087, 2096, 8443];
-	let cidrList = [];
-	try { const res = await fetch(cidr_url); cidrList = res.ok ? await normalizeToArray(await res.text()) : ['104.16.0.0/13'] } catch { cidrList = ['104.16.0.0/13'] }
+	const cidrUrl = carrierFileCode === 'cf'
+		? `https://raw.githubusercontent.com/${SIGNATURE_TOKENS[1]}/${SIGNATURE_TOKENS[1]}/main/CF-CIDR.txt`
+		: `https://raw.githubusercontent.com/${SIGNATURE_TOKENS[1]}/${SIGNATURE_TOKENS[1]}/main/CF-CIDR/${carrierFileCode}.txt`;
+	const cfname = CARRIER_NAME_MAP[carrierFileCode] || 'CF官方优选';
 
-	const generateRandomIPFromCIDR = (cidr: any) => {
-		const [baseIP, prefixLength] = cidr.split('/'), prefix = parseInt(prefixLength), hostBits = 32 - prefix;
-		const ipInt = baseIP.split('.').reduce((a: any, p: any, i: any) => a | (parseInt(p) << (24 - i * 8)), 0);
-		const randomOffset = Math.floor(Math.random() * Math.pow(2, hostBits));
-		const mask = (0xFFFFFFFF << hostBits) >>> 0, randomIP = (((ipInt & mask) >>> 0) + randomOffset) >>> 0;
+	let cidrList: string[];
+	const cachedCidr = cidrListCache.get(cidrUrl);
+	if (cachedCidr && Date.now() < cachedCidr.expiresAt) {
+		cidrList = cachedCidr.list;
+	} else {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), 3000);
+		try {
+			const res = await fetch(cidrUrl, { signal: controller.signal });
+			const parsed = res.ok ? normalizeToArray(await res.text()).filter((item) => item.includes('/')) : [];
+			cidrList = parsed.length > 0 ? parsed : [...FALLBACK_CIDR_LIST];
+			if (parsed.length > 0) {
+				cidrListCache.set(cidrUrl, { list: cidrList, expiresAt: Date.now() + CIDR_CACHE_TTL_MS });
+			}
+		} catch {
+			cidrList = [...FALLBACK_CIDR_LIST];
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	const generateRandomIPFromCIDR = (cidr: string) => {
+		const [baseIP, prefixLength] = cidr.split('/');
+		const rawPrefix = parseInt(prefixLength, 10);
+		const prefix = Number.isFinite(rawPrefix) ? Math.min(32, Math.max(0, rawPrefix)) : 24;
+		const hostBits = 32 - prefix;
+		const ipInt = baseIP.split('.').reduce((a, p, i) => a | ((parseInt(p, 10) & 0xff) << (24 - i * 8)), 0) >>> 0;
+		const randomOffset = hostBits === 0 ? 0 : Math.floor(Math.random() * Math.pow(2, hostBits));
+		const mask = hostBits === 32 ? 0 : (0xFFFFFFFF << hostBits) >>> 0;
+		const randomIP = (((ipInt & mask) >>> 0) + randomOffset) >>> 0;
 		return [(randomIP >>> 24) & 0xFF, (randomIP >>> 16) & 0xFF, (randomIP >>> 8) & 0xFF, randomIP & 0xFF].join('.');
 	};
 	const randomIPs = Array.from({ length: count }, (_, index) => {
 		const ip = generateRandomIPFromCIDR(cidrList[Math.floor(Math.random() * cidrList.length)]);
 		const targetPortParam = selectedPort === -1
-			? cfport[Math.floor(Math.random() * cfport.length)]
+			? CF_TLS_PORTS[Math.floor(Math.random() * CF_TLS_PORTS.length)]
 			: selectedPort;
 		return `${ip}:${targetPortParam}#${cfname}${index + 1}`;
 	});
@@ -617,7 +704,7 @@ export async function fetchSubGeneratorData(subGenHost: any, uid = "000000") {
 				if (addrMatch) {
 					let hostPortStr = addrMatch[1], remarkText = ''; // 域名:端口 或 IP:端口
 					const remarkMatch = rowText.match(/#(.+)$/);
-					if (remarkMatch) remarkText = '#' + decodeURIComponent(remarkMatch[1]);
+					if (remarkMatch) remarkText = '#' + safeDecodeURIComponent(remarkMatch[1]);
 					optimizedIps.push(hostPortStr + remarkText);
 				}
 			} else {
@@ -625,212 +712,196 @@ export async function fetchSubGeneratorData(subGenHost: any, uid = "000000") {
 			}
 		}
 	} catch (error) {
-		optimizedIps.push(`127.0.0.1:1234#${subGenHost}优选订阅生成器异常:${error.message}`);
+		optimizedIps.push(`127.0.0.1:1234#${subGenHost}优选订阅生成器异常:${getErrorMessage(error)}`);
 	}
 
 	return [optimizedIps, extraNodeLinks];
 }
 
-export async function fetchOptimizedIpApis(urls: any, defaultPort = '443', uid = "000000", timeoutMs = 3000) {
-	if (!urls?.length) return [[], [], [], []];
-	const results = new Set(), proxyIpPool = new Set();
-	let plainSubLinksText = '', subConverterTargetUrls: any = [];
-	await Promise.allSettled(urls.map(async (url: string) => {
-		// 检查URL是否包含备注名
-		const hashIndex = url.indexOf('#');
-		const urlWithoutHash = hashIndex > -1 ? url.substring(0, hashIndex) : url;
-		const apiRemarkName = hashIndex > -1 ? decodeURIComponent(url.substring(hashIndex + 1)) : null;
-		const useOptimizedAsProxyIp = url.toLowerCase().includes('proxyip=true');
-		if (urlWithoutHash.toLowerCase().startsWith('sub://')) {
-			try {
-				const [optimizedIps, extraNodeLinks] = await fetchSubGeneratorData(urlWithoutHash, uid);
-				// 处理第一个数组 - 优选IP
-				if (apiRemarkName) {
-					for (const ip of optimizedIps) {
-						const processedIps = ip.includes('#')
-							? `${ip} [${apiRemarkName}]`
-							: `${ip}#[${apiRemarkName}]`;
-						results.add(processedIps);
-						if (useOptimizedAsProxyIp) proxyIpPool.add(ip.split('#')[0]);
-					}
-				} else {
-					for (const ip of optimizedIps) {
-						results.add(ip);
-						if (useOptimizedAsProxyIp) proxyIpPool.add(ip.split('#')[0]);
-					}
-				}
-				// 处理第二个数组 - 其他节点LINK
-				if (extraNodeLinks && typeof extraNodeLinks === 'string' && apiRemarkName) {
-					const processedLinkText = extraNodeLinks.replace(/([a-z][a-z0-9+\-.]*:\/\/[^\r\n]*?)(\r?\n|$)/gi, (_match, link, lineEnd) => {
-						const fullLink = link.includes('#')
-							? `${link}${encodeURIComponent(` [${apiRemarkName}]`)}`
-							: `${link}${encodeURIComponent(`#[${apiRemarkName}]`)}`;
-						return `${fullLink}${lineEnd}`;
-					});
-					plainSubLinksText += processedLinkText;
-				} else if (extraNodeLinks && typeof extraNodeLinks === 'string') {
-					plainSubLinksText += extraNodeLinks;
-				}
-			} catch (e) { }
-			return;
-		}
+const IPV6_BARE_PATTERN = /^[^[\]]*:[^[\]]*:[^[\]]/;
 
+function appendRemarkToIpItem(ipItem: string, apiRemarkName: string | null): string {
+	if (!apiRemarkName) return ipItem;
+	return ipItem.includes("#") ? `${ipItem} [${apiRemarkName}]` : `${ipItem}#[${apiRemarkName}]`;
+}
+
+function appendRemarkToSubLinks(linkText: string, apiRemarkName: string | null): string {
+	if (!apiRemarkName) return linkText;
+	return linkText.replace(/([a-z][a-z0-9+\-.]*:\/\/[^\r\n]*?)(\r?\n|$)/gi, (_match, link, lineEnd) => {
+		const fullLink = link.includes("#")
+			? `${link}${encodeURIComponent(` [${apiRemarkName}]`)}`
+			: `${link}${encodeURIComponent(`#[${apiRemarkName}]`)}`;
+		return `${fullLink}${lineEnd}`;
+	});
+}
+
+function decodeResponseBuffer(buffer: ArrayBuffer, contentTypeHeader: string): string {
+	const charset = contentTypeHeader.toLowerCase().match(/charset=([^\s;]+)/i)?.[1] || "";
+	const decoders = charset.includes("gb") ? ["gb2312", "utf-8"] : ["utf-8", "gb2312"];
+
+	for (const encoding of decoders) {
 		try {
-			const controller = new AbortController();
-			const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-			const response = await fetch(urlWithoutHash, { signal: controller.signal, headers: { 'User-Agent': AGGREGATE_SUB_UA + ' Uid/0x' + uid + ' Version/' + EDT_VERSION_CODE } });
-			clearTimeout(timeoutId);
-			let text = '';
-			try {
-				const buffer = await response.arrayBuffer();
-				const contentType = (response.headers.get('content-type') || '').toLowerCase();
-				const charset = contentType.match(/charset=([^\s;]+)/i)?.[1]?.toLowerCase() || '';
+			const decoded = new TextDecoder(encoding).decode(buffer);
+			if (decoded.length > 0 && !decoded.includes("\ufffd")) return decoded;
+		} catch {}
+	}
+	return TEXT_DECODER.decode(buffer);
+}
 
-				// 根据 Content-Type 响应头判断编码优先级
-				let decoders = ['utf-8', 'gb2312']; // 默认优先 UTF-8
-				if (charset.includes('gb') || charset.includes('gbk') || charset.includes('gb2312')) {
-					decoders = ['gb2312', 'utf-8']; // 如果明确指定 GB 系编码，优先尝试 GB2312
-				}
+function tryDecodeBase64Text(rawText: string): string {
+	const cleanText = rawText.replace(/\s/g, "");
+	if (!cleanText || cleanText.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanText)) {
+		return rawText;
+	}
+	try {
+		const binary = atob(cleanText);
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+		return TEXT_DECODER.decode(bytes);
+	} catch {
+		return rawText;
+	}
+}
 
-				// 尝试多种编码解码
-				let decodeSuccess = false;
-				for (const decoder of decoders) {
-					try {
-						const decoded = new TextDecoder(decoder).decode(buffer);
-						// 验证解码结果的有效性
-						if (decoded && decoded.length > 0 && !decoded.includes('\ufffd')) {
-							text = decoded;
-							decodeSuccess = true;
-							break;
-						} else if (decoded && decoded.length > 0) {
-							// 如果有替换字符 (U+FFFD)，说明编码不匹配，继续尝试下一个编码
-							continue;
-						}
-					} catch (e) {
-						// 该编码解码失败，尝试下一个
-						continue;
+function parseOptimizedPlainLines(
+	lines: string[],
+	port: string,
+	apiRemarkName: string | null,
+	useOptimizedAsProxyIp: boolean,
+	results: Set<string>,
+	proxyIpPool: Set<string>,
+): void {
+	for (const line of lines) {
+		const hashIndex = line.indexOf("#");
+		const hostPart = hashIndex > -1 ? line.substring(0, hashIndex) : line;
+		const remark = hashIndex > -1 ? line.substring(hashIndex) : "";
+		let hasPort = false;
+		if (hostPart.startsWith("[")) {
+			hasPort = /\]:(\d+)$/.test(hostPart);
+		} else {
+			const colonIndex = hostPart.lastIndexOf(":");
+			hasPort = colonIndex > -1 && /^\d+$/.test(hostPart.substring(colonIndex + 1));
+		}
+		const ipItem = hasPort ? line : `${hostPart}:${port}${remark}`;
+		results.add(appendRemarkToIpItem(ipItem, apiRemarkName));
+		if (useOptimizedAsProxyIp) proxyIpPool.add(ipItem.split("#")[0]);
+	}
+}
+
+function parseOptimizedCsvLines(
+	lines: string[],
+	port: string,
+	apiRemarkName: string | null,
+	useOptimizedAsProxyIp: boolean,
+	results: Set<string>,
+	proxyIpPool: Set<string>,
+): void {
+	const headers = lines[0].split(",").map((h) => h.trim());
+	const dataLines = lines.slice(1);
+
+	if (headers.includes("IP地址") && headers.includes("端口") && headers.includes("数据中心")) {
+		const ipIdx = headers.indexOf("IP地址");
+		const portIdx = headers.indexOf("端口");
+		const remarkIdx = headers.indexOf("国家") > -1
+			? headers.indexOf("国家")
+			: headers.indexOf("城市") > -1
+				? headers.indexOf("城市")
+				: headers.indexOf("数据中心");
+		const tlsIdx = headers.indexOf("TLS");
+
+		for (const line of dataLines) {
+			const cols = line.split(",").map((c) => c.trim());
+			if (tlsIdx !== -1 && cols[tlsIdx]?.toLowerCase() !== "true") continue;
+			const wrappedIP = IPV6_BARE_PATTERN.test(cols[ipIdx]) ? `[${cols[ipIdx]}]` : cols[ipIdx];
+			const ipItem = `${wrappedIP}:${cols[portIdx]}#${cols[remarkIdx]}`;
+			results.add(appendRemarkToIpItem(ipItem, apiRemarkName));
+			if (useOptimizedAsProxyIp) proxyIpPool.add(`${wrappedIP}:${cols[portIdx]}`);
+		}
+		return;
+	}
+
+	if (headers.some((h) => h.includes("IP")) && headers.some((h) => h.includes("延迟")) && headers.some((h) => h.includes("下载速度"))) {
+		const ipIdx = headers.findIndex((h) => h.includes("IP"));
+		const delayIdx = headers.findIndex((h) => h.includes("延迟"));
+		const speedIdx = headers.findIndex((h) => h.includes("下载速度"));
+
+		for (const line of dataLines) {
+			const cols = line.split(",").map((c) => c.trim());
+			const wrappedIP = IPV6_BARE_PATTERN.test(cols[ipIdx]) ? `[${cols[ipIdx]}]` : cols[ipIdx];
+			const ipItem = `${wrappedIP}:${port}#CF优选 ${cols[delayIdx]}ms ${cols[speedIdx]}MB/s`;
+			results.add(appendRemarkToIpItem(ipItem, apiRemarkName));
+			if (useOptimizedAsProxyIp) proxyIpPool.add(`${wrappedIP}:${port}`);
+		}
+	}
+}
+
+export async function fetchOptimizedIpApis(urls: any, defaultPort = "443", uid = "000000", timeoutMs = 3000) {
+	if (!urls?.length) return [[], [], [], []];
+	const results = new Set<string>();
+	const proxyIpPool = new Set<string>();
+	const subConverterTargetUrls: string[] = [];
+	const plainSubLinksParts: string[] = [];
+
+	await Promise.allSettled(
+		urls.map(async (url: string) => {
+			const hashIndex = url.indexOf("#");
+			const urlWithoutHash = hashIndex > -1 ? url.substring(0, hashIndex) : url;
+			const apiRemarkName = hashIndex > -1 ? safeDecodeURIComponent(url.substring(hashIndex + 1)) : null;
+			const useOptimizedAsProxyIp = url.toLowerCase().includes("proxyip=true");
+
+			if (urlWithoutHash.toLowerCase().startsWith("sub://")) {
+				try {
+					const [optimizedIps, extraNodeLinks] = await fetchSubGeneratorData(urlWithoutHash, uid);
+					for (const ip of optimizedIps as string[]) {
+						results.add(appendRemarkToIpItem(ip, apiRemarkName));
+						if (useOptimizedAsProxyIp) proxyIpPool.add(ip.split("#")[0]);
 					}
-				}
+					if (typeof extraNodeLinks === "string" && extraNodeLinks) {
+						plainSubLinksParts.push(appendRemarkToSubLinks(extraNodeLinks, apiRemarkName));
+					}
+				} catch {}
+				return;
+			}
 
-				// 如果所有编码都失败或无效，尝试 response.text()
-				if (!decodeSuccess) {
-					text = await response.text();
+			try {
+				const controller = new AbortController();
+				const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+				let response: Response;
+				try {
+					response = await fetch(urlWithoutHash, {
+						signal: controller.signal,
+						headers: { "User-Agent": `${AGGREGATE_SUB_UA} Uid/0x${uid} Version/${EDT_VERSION_CODE}` },
+					});
+				} finally {
+					clearTimeout(timeoutId);
 				}
+				if (!response.ok) return;
 
-				// 如果返回的是空或无效数据，返回
-				if (!text || text.trim().length === 0) {
+				const buffer = await response.arrayBuffer();
+				const text = decodeResponseBuffer(buffer, response.headers.get("content-type") || "");
+				if (!text.trim()) return;
+
+				const preprocessedSubText = tryDecodeBase64Text(text);
+				if (preprocessedSubText.split("#")[0].includes("://")) {
+					plainSubLinksParts.push(appendRemarkToSubLinks(preprocessedSubText, apiRemarkName));
 					return;
 				}
-			} catch (e) {
-				console.error('Failed to decode response:', e);
-				return;
-			}
 
-			// 预处理订阅内容
-			/*
-			if (text.includes('proxies:') || (text.includes('outbounds"') && text.includes('inbounds"'))) {// Clash Singbox 配置
-				需要订阅转换订阅URLs.add(url);
-				return;
-			}
-			*/
+				const lines = text.trim().split("\n").map((l) => l.trim()).filter(Boolean);
+				const isCSV = lines.length > 1 && lines[0].includes(",");
+				const parsedUrl = new URL(urlWithoutHash);
+				const port = parsedUrl.searchParams.get("port") || defaultPort;
 
-			let preprocessedSubText = text;
-			const cleanText = typeof text === 'string' ? text.replace(/\s/g, '') : '';
-			if (cleanText.length > 0 && cleanText.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(cleanText)) {
-				try {
-					const bytes = new Uint8Array(atob(cleanText).split('').map(c => c.charCodeAt(0)));
-					preprocessedSubText = new TextDecoder('utf-8').decode(bytes);
-				} catch { }
-			}
-			if (preprocessedSubText.split('#')[0].includes('://')) {
-				// 处理LINK内容
-				if (apiRemarkName) {
-					const processedLinkText = preprocessedSubText.replace(/([a-z][a-z0-9+\-.]*:\/\/[^\r\n]*?)(\r?\n|$)/gi, (_match, link, lineEnd) => {
-						const fullLink = link.includes('#')
-							? `${link}${encodeURIComponent(` [${apiRemarkName}]`)}`
-							: `${link}${encodeURIComponent(`#[${apiRemarkName}]`)}`;
-						return `${fullLink}${lineEnd}`;
-					});
-					plainSubLinksText += processedLinkText + '\n';
+				if (isCSV) {
+					parseOptimizedCsvLines(lines, port, apiRemarkName, useOptimizedAsProxyIp, results, proxyIpPool);
 				} else {
-					plainSubLinksText += preprocessedSubText + '\n';
+					parseOptimizedPlainLines(lines, port, apiRemarkName, useOptimizedAsProxyIp, results, proxyIpPool);
 				}
-				return;
-			}
+			} catch {}
+		}),
+	);
 
-			const lines = text.trim().split('\n').map(l => l.trim()).filter(l => l);
-			const isCSV = lines.length > 1 && lines[0].includes(',');
-			const IPV6_PATTERN = /^[^\[\]]*:[^\[\]]*:[^\[\]]/;
-			const parsedUrl = new URL(urlWithoutHash);
-			if (!isCSV) {
-				lines.forEach(line => {
-					const lineHashIndex = line.indexOf('#');
-					const [hostPart, remark] = lineHashIndex > -1 ? [line.substring(0, lineHashIndex), line.substring(lineHashIndex)] : [line, ''];
-					let hasPort = false;
-					if (hostPart.startsWith('[')) {
-						hasPort = /\]:(\d+)$/.test(hostPart);
-					} else {
-						const colonIndex = hostPart.lastIndexOf(':');
-						hasPort = colonIndex > -1 && /^\d+$/.test(hostPart.substring(colonIndex + 1));
-					}
-					const port = parsedUrl.searchParams.get('port') || defaultPort;
-					const ipItem = hasPort ? line : `${hostPart}:${port}${remark}`;
-					// 处理第一个数组 - 优选IP
-					if (apiRemarkName) {
-						const processedIps = ipItem.includes('#')
-							? `${ipItem} [${apiRemarkName}]`
-							: `${ipItem}#[${apiRemarkName}]`;
-						results.add(processedIps);
-					} else {
-						results.add(ipItem);
-					}
-					if (useOptimizedAsProxyIp) proxyIpPool.add(ipItem.split('#')[0]);
-				});
-			} else {
-				const headers = lines[0].split(',').map(h => h.trim());
-				const dataLines = lines.slice(1);
-				if (headers.includes('IP地址') && headers.includes('端口') && headers.includes('数据中心')) {
-					const ipIdx = headers.indexOf('IP地址'), portIdx = headers.indexOf('端口');
-					const remarkIdx = headers.indexOf('国家') > -1 ? headers.indexOf('国家') :
-						headers.indexOf('城市') > -1 ? headers.indexOf('城市') : headers.indexOf('数据中心');
-					const tlsIdx = headers.indexOf('TLS');
-					dataLines.forEach(line => {
-						const cols = line.split(',').map(c => c.trim());
-						if (tlsIdx !== -1 && cols[tlsIdx]?.toLowerCase() !== 'true') return;
-						const wrappedIP = IPV6_PATTERN.test(cols[ipIdx]) ? `[${cols[ipIdx]}]` : cols[ipIdx];
-						const ipItem = `${wrappedIP}:${cols[portIdx]}#${cols[remarkIdx]}`;
-						// 处理第一个数组 - 优选IP
-						if (apiRemarkName) {
-							const processedIps = `${ipItem} [${apiRemarkName}]`;
-							results.add(processedIps);
-						} else {
-							results.add(ipItem);
-						}
-						if (useOptimizedAsProxyIp) proxyIpPool.add(`${wrappedIP}:${cols[portIdx]}`);
-					});
-				} else if (headers.some(h => h.includes('IP')) && headers.some(h => h.includes('延迟')) && headers.some(h => h.includes('下载速度'))) {
-					const ipIdx = headers.findIndex(h => h.includes('IP'));
-					const delayIdx = headers.findIndex(h => h.includes('延迟'));
-					const speedIdx = headers.findIndex(h => h.includes('下载速度'));
-					const port = parsedUrl.searchParams.get('port') || defaultPort;
-					dataLines.forEach(line => {
-						const cols = line.split(',').map(c => c.trim());
-						const wrappedIP = IPV6_PATTERN.test(cols[ipIdx]) ? `[${cols[ipIdx]}]` : cols[ipIdx];
-						const ipItem = `${wrappedIP}:${port}#CF优选 ${cols[delayIdx]}ms ${cols[speedIdx]}MB/s`;
-						// 处理第一个数组 - 优选IP
-						if (apiRemarkName) {
-							const processedIps = `${ipItem} [${apiRemarkName}]`;
-							results.add(processedIps);
-						} else {
-							results.add(ipItem);
-						}
-						if (useOptimizedAsProxyIp) proxyIpPool.add(`${wrappedIP}:${port}`);
-					});
-				}
-			}
-		} catch (e) { }
-	}));
-	// 将LINK内容转换为数组并去重
-	const linkList = plainSubLinksText.trim() ? [...new Set(plainSubLinksText.split(/\r?\n/).filter(line => line.trim() !== ''))] : [];
+	const plainSubLinksText = plainSubLinksParts.join("\n").trim();
+	const linkList = plainSubLinksText ? [...new Set(plainSubLinksText.split(/\r?\n/).filter((line) => line.trim() !== ""))] : [];
 	return [Array.from(results), linkList, subConverterTargetUrls, Array.from(proxyIpPool)];
 }

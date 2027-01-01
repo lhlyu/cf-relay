@@ -1,7 +1,6 @@
-import { concatByteArrays, toUint8Array } from "../protocols/parsers.ts";
-import { stripIPv6Brackets, textDecoder, textEncoder } from "./tls-client.ts";
-import { CONNECT_TIMEOUT_MS, isIPv4, withTimeout } from "./turn.ts";
-import { queryDoh } from "../utils/common.ts";
+import { stripIPv6Brackets } from "./tls-client.ts";
+import { CONNECT_TIMEOUT_MS, isIPv4 } from "./turn.ts";
+import { concatByteArrays, queryDoh, TEXT_DECODER, TEXT_ENCODER, toUint8Array, withTimeout } from "../utils/common.ts";
 
 const SSTP_TCP_MSS = 1400;
 
@@ -64,10 +63,10 @@ export async function sstpConnect(proxy: any, targetHost: string, targetPort: nu
 		return result;
 	};
 	const readHttpLine = async () => {
-		for (; ;) {
+		while (true) {
 			const lineEnd = bufferedBytes.indexOf(10);
 			if (lineEnd >= 0) {
-				const line = textDecoder.decode(bufferedBytes.subarray(0, lineEnd));
+				const line = TEXT_DECODER.decode(bufferedBytes.subarray(0, lineEnd));
 				bufferedBytes = bufferedBytes.subarray(lineEnd + 1);
 				return line.replace(/\r$/, '');
 			}
@@ -136,7 +135,7 @@ export async function sstpConnect(proxy: any, targetHost: string, targetPort: nu
 		writer = socket.writable.getWriter();
 
 		const displayHost = serverHost.includes(':') ? `[${serverHost}]` : serverHost;
-		const httpRequest = textEncoder.encode(
+		const httpRequest = TEXT_ENCODER.encode(
 			`SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ HTTP/1.1\r\n`
 			+ `Host: ${Number(serverPort) === 443 ? displayHost : `${displayHost}:${serverPort}`}\r\n`
 			+ 'Content-Length: 18446744073709551615\r\n'
@@ -166,7 +165,7 @@ export async function sstpConnect(proxy: any, targetHost: string, targetPort: nu
 		)), CONNECT_TIMEOUT_MS, 'SSTP HTTP handshake request timed out');
 
 		const statusLine = await withTimeout(readHttpLine(), CONNECT_TIMEOUT_MS, 'SSTP HTTP handshake timed out');
-		for (; ;) {
+		while (true) {
 			const line = await withTimeout(readHttpLine(), CONNECT_TIMEOUT_MS, 'SSTP HTTP header read timed out');
 			if (line === '') break;
 		}
@@ -176,8 +175,8 @@ export async function sstpConnect(proxy: any, targetHost: string, targetPort: nu
 		const sendPapIfReady = async () => {
 			if (!localLcpAcked || !peerLcpAcked || !papRequired || papSent) return;
 			if (proxy.username === null || proxy.password === null) throw new Error('SSTP server requires PAP authentication');
-			const username = textEncoder.encode(proxy.username);
-			const password = textEncoder.encode(proxy.password);
+			const username = TEXT_ENCODER.encode(proxy.username);
+			const password = TEXT_ENCODER.encode(proxy.password);
 			if (username.byteLength > 255 || password.byteLength > 255) throw new Error('SSTP username/password is too long');
 			const papLength = 6 + username.byteLength + password.byteLength;
 			const frame = new Uint8Array(2 + papLength);
@@ -362,7 +361,7 @@ export async function sstpConnect(proxy: any, targetHost: string, targetPort: nu
 					writer.write(buildTcpFrame(0x10)).catch(() => { });
 				};
 
-				for (; ;) {
+				while (true) {
 					const packet = await readPacket(60000);
 					if (packet.isControl) continue;
 					const ppp = parsePPPFrame(packet.body);

@@ -1,11 +1,19 @@
-import { extractTrojanFallbackHandshake, toUint8Array, connectTrojanFallback } from "./parsers.ts";
-import { beginTcpGeneration, getByteLength } from "./xhttp.ts";
+import { extractTrojanFallbackHandshake, connectTrojanFallback } from "./parsers.ts";
+import { beginTcpGeneration } from "./xhttp.ts";
 import { runtimeState, UPLINK_COALESCE_TARGET_BYTES, UPLINK_QUEUE_MAX_BYTES, UPLINK_QUEUE_MAX_ITEMS, DOWNLINK_GRAIN_LOW_WATERMARK, DOWNLINK_GRAIN_PACKET_BYTES, DOWNLINK_GRAIN_TAIL_THRESHOLD, DOWNLINK_GRAIN_MAX_WAIT_ROUNDS, SIGNATURE_TOKENS } from "../state.ts";
 import { httpConnect, httpsConnect, socks5Connect, createRequestTcpConnector } from "../upstream/connector.ts";
 import { sstpConnect } from "../upstream/sstp.ts";
 import { isIPHostname } from "../upstream/tls-client.ts";
 import { isIPv4, turnConnect } from "../upstream/turn.ts";
-import { queryDoh, log, resolveAddressPort } from "../utils/common.ts";
+import { compileWildcardPatterns, getByteLength, log, queryDoh, resolveAddressPort, TEXT_ENCODER, toUint8Array, withTimeout } from "../utils/common.ts";
+
+const SPEED_TEST_DOMAINS: readonly string[] = ["speed.cloudflare.com", "cp.cloudflare.com"];
+const LOCAL_204_CLOSE_BYTES = TEXT_ENCODER.encode(
+	"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+);
+const LOCAL_204_KEEP_ALIVE_BYTES = TEXT_ENCODER.encode(
+	"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+);
 
 export async function forwardTcpData(host: any, portNum: number, rawData: any, ws: any, respHeader: any, remoteConnWrapper: any, yourUUID: any, request: any = null, proxyCtx: any = {}, allowTrojanFallback = false, trojanFallbackFirstPacket: any = null, connectOnly = false) {
 	const ctxProxyIp = proxyCtx.proxyIp || '';
@@ -13,6 +21,13 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 	const ctxProxyGlobal = proxyCtx.proxyGlobal !== undefined ? proxyCtx.proxyGlobal : false;
 	const ctxProxyParams = proxyCtx.proxyParams || {};
 	const ctxProxyFallback = proxyCtx.proxyFallback !== undefined ? proxyCtx.proxyFallback : true;
+	const reqPreloadRaceDial = proxyCtx.runtime ? proxyCtx.runtime.preloadRaceDial : runtimeState.preloadRaceDial;
+	const reqTcpConcurrentDialCount = proxyCtx.runtime ? proxyCtx.runtime.tcpConcurrentDialCount : runtimeState.tcpConcurrentDialCount;
+	const reqProxyConcurrentDialCount = proxyCtx.runtime ? proxyCtx.runtime.proxyConcurrentDialCount : runtimeState.proxyConcurrentDialCount;
+	const reqSocks5WhitelistPatterns: RegExp[] =
+		proxyCtx.runtime?.socks5WhitelistPatterns ||
+		runtimeState.cachedSocks5WhitelistPatterns ||
+		compileWildcardPatterns(runtimeState.socks5Whitelist);
 	let proxyIpIndex = 0;
 	log(`[TCP转发] 目标: ${host}:${portNum} | 反代IP: ${ctxProxyIp} | 反代兜底: ${ctxProxyFallback ? '是' : '否'} | 反代类型: ${ctxProxyType || 'proxyip'} | 全局: ${ctxProxyGlobal ? '是' : '否'}`);
 	const connectTimeoutMs = 1000;
@@ -55,10 +70,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 	};
 
 	async function waitForSocketOpen(remoteSock: any, timeoutMs = connectTimeoutMs) {
-		await Promise.race([
-			remoteSock.opened,
-			new Promise((_, reject) => setTimeout(() => reject(new Error('连接超时')), timeoutMs))
-		]);
+		await withTimeout(remoteSock.opened, timeoutMs, '连接超时');
 	}
 
 	async function openTcpConnection(address: any, port: any) {
@@ -103,7 +115,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 	}
 
 	async function buildPreloadRaceCandidates(address: any, port: any) {
-		if (!runtimeState.preloadRaceDial || isIPHostname(address)) return null;
+		if (!reqPreloadRaceDial || isIPHostname(address)) return null;
 		log(`[TCP直连] 预加载竞速拨号开启，开始并发查询 ${address} 的 A/AAAA 记录`);
 		const [aRecords, aaaaRecords] = await Promise.all([
 			queryDoh(address, 'A'),
@@ -117,7 +129,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 			const data = r.data;
 			return r.type === 28 && typeof data === 'string' && isIPHostname(data) ? [data] : [];
 		}))];
-		const dialLimit = Math.max(1, runtimeState.tcpConcurrentDialCount | 0);
+		const dialLimit = Math.max(1, reqTcpConcurrentDialCount | 0);
 		const ipList = ipv4List.length >= dialLimit
 			? ipv4List.slice(0, dialLimit)
 			: ipv4List.concat(ipv6List.slice(0, dialLimit - ipv4List.length));
@@ -135,7 +147,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 
 	async function connectDirect(address: any, port: any, data: any = null, enablePreload = false) {
 		const preloadCandidateList = enablePreload ? await buildPreloadRaceCandidates(address, port) : null;
-		const candidateList = preloadCandidateList || Array.from({ length: runtimeState.tcpConcurrentDialCount }, (_, attempt) => ({ hostname: address, port, attempt }));
+		const candidateList = preloadCandidateList || Array.from({ length: reqTcpConcurrentDialCount }, (_, attempt) => ({ hostname: address, port, attempt }));
 		log(preloadCandidateList
 			? `[TCP直连] 并发尝试 ${candidateList.length} 路: ${candidateList.map(candidate => `${candidate.hostname}:${candidate.port}`).join(', ')}`
 			: `[TCP直连] 并发尝试 ${candidateList.length} 路: ${address}:${port}`);
@@ -158,7 +170,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 
 	async function connectProxyIP(address: any, port: any, data: any = null, allProxyIps: any = null, enableFallbackOnFail = true) {
 		if (allProxyIps && allProxyIps.length > 0) {
-			const effectiveConcurrency = Math.max(1, Math.floor(Number(runtimeState.proxyConcurrentDialCount) || 1));
+			const effectiveConcurrency = Math.max(1, Math.floor(Number(reqProxyConcurrentDialCount) || 1));
 			for (let i = 0; i < allProxyIps.length; i += effectiveConcurrency) {
 				const candidateList = [];
 				for (let j = 0; j < effectiveConcurrency && i + j < allProxyIps.length; j++) {
@@ -189,14 +201,52 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 		}
 	}
 
-	async function connecttoPry(allowFirstPacket = true) {
+	async function dialUpstreamProxySocket(currentFirstPacket: any) {
+		if (useTrojanFallback) {
+			log(`[木马反代] 代理到: ${host}:${portNum}`);
+			return connectTrojanFallback(currentFirstPacket, tcpConnect, trojanFallbackTarget);
+		}
+		switch (ctxProxyType) {
+			case "socks5":
+				log(`[SOCKS5代理] 代理到: ${host}:${portNum}`);
+				return socks5Connect(host, portNum, currentFirstPacket, tcpConnect, ctxProxyParams);
+			case "http":
+				log(`[HTTP代理] 代理到: ${host}:${portNum}`);
+				return httpConnect(host, portNum, currentFirstPacket, false, tcpConnect, ctxProxyParams);
+			case "https":
+				log(`[HTTPS代理] 代理到: ${host}:${portNum}`);
+				return isIPHostname(ctxProxyParams.hostname)
+					? httpsConnect(host, portNum, currentFirstPacket, tcpConnect, ctxProxyParams)
+					: httpConnect(host, portNum, currentFirstPacket, true, tcpConnect, ctxProxyParams);
+			case "turn": {
+				log(`[TURN代理] 代理到: ${host}:${portNum}`);
+				const socket = await turnConnect(ctxProxyParams, host, portNum, tcpConnect);
+				await writeFirstPacket(socket, currentFirstPacket);
+				return socket;
+			}
+			case "sstp": {
+				log(`[SSTP代理] 代理到: ${host}:${portNum}`);
+				const socket = await sstpConnect(ctxProxyParams, host, portNum, tcpConnect);
+				await writeFirstPacket(socket, currentFirstPacket);
+				return socket;
+			}
+			default: {
+				log(`[反代连接] 代理到: ${host}:${portNum}`);
+				const allProxyIps = await resolveAddressPort(ctxProxyIp, host, yourUUID);
+				return connectProxyIP(`${SIGNATURE_TOKENS[0]}.tp1.${SIGNATURE_TOKENS[2]}.xyz`, 1, currentFirstPacket, allProxyIps, ctxProxyFallback);
+			}
+		}
+	}
+
+	async function connectViaProxy(allowFirstPacket = true) {
 		if (remoteConnWrapper.connectingPromise) {
 			await remoteConnWrapper.connectingPromise;
 			return;
 		}
 		const { generation: currentGeneration, downlinkDrain } = beginTcpGeneration(remoteConnWrapper);
 
-		let shouldSendFirstPacket = false, currentFirstPacket = null;
+		let shouldSendFirstPacket = false;
+		let currentFirstPacket = null;
 		if (useTrojanFallback) {
 			if (allowFirstPacket && !sentFirstPacketViaProxy && getByteLength(trojanFallbackFirstPacket) > 0) {
 				currentFirstPacket = trojanFallbackFirstPacket;
@@ -210,47 +260,13 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 		}
 
 		const currentConnectTask = (async () => {
-			let newSocket = null;
+			let newSocket: any = null;
 			try {
-				if (useTrojanFallback) {
-					log(`[木马反代] 代理到: ${host}:${portNum}`);
-					newSocket = await connectTrojanFallback(currentFirstPacket, tcpConnect, trojanFallbackTarget);
-				} else if (ctxProxyType === 'socks5') {
-					log(`[SOCKS5代理] 代理到: ${host}:${portNum}`);
-					newSocket = await socks5Connect(host, portNum, currentFirstPacket, tcpConnect, ctxProxyParams);
-				} else if (ctxProxyType === 'http') {
-					log(`[HTTP代理] 代理到: ${host}:${portNum}`);
-					newSocket = await httpConnect(host, portNum, currentFirstPacket, false, tcpConnect, ctxProxyParams);
-				} else if (ctxProxyType === 'https') {
-					log(`[HTTPS代理] 代理到: ${host}:${portNum}`);
-					newSocket = isIPHostname(ctxProxyParams.hostname)
-						? await httpsConnect(host, portNum, currentFirstPacket, tcpConnect, ctxProxyParams)
-						: await httpConnect(host, portNum, currentFirstPacket, true, tcpConnect, ctxProxyParams);
-				} else if (ctxProxyType === 'turn') {
-					log(`[TURN代理] 代理到: ${host}:${portNum}`);
-					newSocket = await turnConnect(ctxProxyParams, host, portNum, tcpConnect);
-					if (getByteLength(currentFirstPacket) > 0) {
-						const writer = newSocket.writable.getWriter();
-						try { await writer.write(toUint8Array(currentFirstPacket)) }
-						finally { try { writer.releaseLock() } catch (e) { } }
-					}
-				} else if (ctxProxyType === 'sstp') {
-					log(`[SSTP代理] 代理到: ${host}:${portNum}`);
-					newSocket = await sstpConnect(ctxProxyParams, host, portNum, tcpConnect);
-					if (getByteLength(currentFirstPacket) > 0) {
-						const writer = newSocket.writable.getWriter();
-						try { await writer.write(toUint8Array(currentFirstPacket)) }
-						finally { try { writer.releaseLock() } catch (e) { } }
-					}
-				} else {
-					log(`[反代连接] 代理到: ${host}:${portNum}`);
-					const allProxyIps = await resolveAddressPort(ctxProxyIp, host, yourUUID);
-					newSocket = await connectProxyIP(`${SIGNATURE_TOKENS[0]}.tp1.${SIGNATURE_TOKENS[2]}.xyz`, 1, currentFirstPacket, allProxyIps, ctxProxyFallback);
-				}
+				newSocket = await dialUpstreamProxySocket(currentFirstPacket);
 				await installActiveSocket(newSocket, currentGeneration, downlinkDrain);
 				if (shouldSendFirstPacket) sentFirstPacketViaProxy = true;
 			} catch (err) {
-				try { newSocket?.close?.() } catch (e) { }
+				try { newSocket?.close?.(); } catch {}
 				if (remoteConnWrapper.generation === currentGeneration) {
 					remoteConnWrapper.socket = null;
 					closeSocketQuietly(ws);
@@ -268,12 +284,12 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 			}
 		}
 	}
-	remoteConnWrapper.retryConnect = async () => connecttoPry(!sentFirstPacketViaProxy);
+	remoteConnWrapper.retryConnect = async () => connectViaProxy(!sentFirstPacketViaProxy);
 
-	if (ctxProxyType && (ctxProxyGlobal || runtimeState.socks5Whitelist.some(p => new RegExp(`^${p.replace(/\*/g, '.*')}$`, 'i').test(host)))) {
+	if (ctxProxyType && (ctxProxyGlobal || reqSocks5WhitelistPatterns.some(pattern => pattern.test(host)))) {
 		log(`[TCP转发] 启用 SOCKS5/HTTP/HTTPS/TURN/SSTP 全局代理`);
 		try {
-			await connecttoPry();
+			await connectViaProxy();
 			if (connectOnly) return remoteConnWrapper.socket;
 		} catch (err) {
 			log(`[TCP转发] SOCKS5/HTTP/HTTPS/TURN/SSTP 代理连接失败: ${err.message}`);
@@ -288,7 +304,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 			const initialSocket = await connectDirect(host, portNum, rawData, true);
 			await installActiveSocket(initialSocket, directGeneration, generationSocket.downlinkDrain, async () => {
 				if (remoteConnWrapper.generation !== directGeneration || remoteConnWrapper.socket !== initialSocket) return;
-				await connecttoPry();
+				await connectViaProxy();
 			});
 			if (connectOnly) return initialSocket;
 		} catch (err) {
@@ -299,7 +315,7 @@ export async function forwardTcpData(host: any, portNum: number, rawData: any, w
 				throw err;
 			}
 			if (ws.readyState !== WebSocket.OPEN) throw err;
-			await connecttoPry();
+			await connectViaProxy();
 			if (connectOnly) return remoteConnWrapper.socket;
 		}
 	}
@@ -309,14 +325,17 @@ export async function forwardUdpData(udpChunk: any, webSocket: any, respHeader: 
 	const reqBytes = toUint8Array(udpChunk);
 	const reqByteLength = reqBytes.byteLength;
 	log(`[UDP转发] 收到 DNS 请求: ${reqByteLength}B -> 8.8.4.4:53`);
+	let tcpSocket: any = null;
+	let writer: any = null;
 	try {
 		const tcpConnect = createRequestTcpConnector(request);
-		const tcpSocket = tcpConnect({ hostname: '8.8.4.4', port: 53 });
+		tcpSocket = tcpConnect({ hostname: '8.8.4.4', port: 53 });
 		let vlessHeader = respHeader;
-		const writer = tcpSocket.writable.getWriter();
+		writer = tcpSocket.writable.getWriter();
 		await writer.write(reqBytes);
 		log(`[UDP转发] DNS 请求已写入上游: ${reqByteLength}B`);
 		writer.releaseLock();
+		writer = null;
 		await tcpSocket.readable.pipeTo(new WritableStream({
 			async write(chunk) {
 				const rawResponse = toUint8Array(chunk);
@@ -342,6 +361,11 @@ export async function forwardUdpData(udpChunk: any, webSocket: any, respHeader: 
 		}));
 	} catch (error) {
 		log(`[UDP转发] DNS 转发失败: ${error?.message || error}`);
+	} finally {
+		if (writer) {
+			try { writer.releaseLock() } catch { }
+		}
+		try { tcpSocket?.close?.() } catch { }
 	}
 }
 
@@ -571,7 +595,7 @@ export function createUplinkWriteQueue({ getWriter: getWriterFn, getConnectTask:
 		if (draining || closed) return;
 		draining = true;
 		try {
-			for (; ;) {
+			while (true) {
 				if (closed) break;
 				const item = bundle();
 				if (!item) break;
@@ -738,7 +762,7 @@ function createDownlinkGrainSender(webSocket: any, headerData: any = null, isAct
 			return;
 		}
 		const sendTask = (async () => {
-			for (; ;) {
+			while (true) {
 				if (!isSenderActive()) {
 					grain.clear();
 					break;
@@ -930,38 +954,25 @@ export async function connectStreams(remoteSocket: any, webSocket: any, headerDa
 }
 
 export function isSpeedTestSite(hostname: any) {
-	const speedTestDomains = ['speed.cloudflare.com', 'cp.cloudflare.com'];
-	hostname = hostname.toLowerCase();
-	return speedTestDomains.some(domain => hostname === domain || hostname.endsWith('.' + domain));
+	const normalized = String(hostname || '').toLowerCase();
+	return SPEED_TEST_DOMAINS.some(domain => normalized === domain || normalized.endsWith('.' + domain));
 }
 
 export function buildLocal204Response(respHeader: any = null) {
-	const local204Payload = new TextEncoder().encode(
-		'HTTP/1.1 204 No Content\r\n' +
-		'Content-Length: 0\r\n' +
-		'Connection: close\r\n' +
-		'\r\n'
-	);
-	if (getByteLength(respHeader) === 0) return local204Payload;
+	if (getByteLength(respHeader) === 0) return LOCAL_204_CLOSE_BYTES;
 	const protocolRespHeader = toUint8Array(respHeader);
-	const response = new Uint8Array(protocolRespHeader.byteLength + local204Payload.byteLength);
+	const response = new Uint8Array(protocolRespHeader.byteLength + LOCAL_204_CLOSE_BYTES.byteLength);
 	response.set(protocolRespHeader, 0);
-	response.set(local204Payload, protocolRespHeader.byteLength);
+	response.set(LOCAL_204_CLOSE_BYTES, protocolRespHeader.byteLength);
 	log(`[TCP转发] 构造本地204响应: ${response.byteLength}B`);
 	return response;
 }
 
 export function buildWsLocal204Response(respHeader: any = null) {
-	const wsLocal204Payload = new TextEncoder().encode(
-		'HTTP/1.1 204 No Content\r\n' +
-		'Content-Length: 0\r\n' +
-		'Connection: keep-alive\r\n' +
-		'\r\n'
-	);
-	if (getByteLength(respHeader) === 0) return wsLocal204Payload;
+	if (getByteLength(respHeader) === 0) return LOCAL_204_KEEP_ALIVE_BYTES;
 	const protocolRespHeader = toUint8Array(respHeader);
-	const response = new Uint8Array(protocolRespHeader.byteLength + wsLocal204Payload.byteLength);
+	const response = new Uint8Array(protocolRespHeader.byteLength + LOCAL_204_KEEP_ALIVE_BYTES.byteLength);
 	response.set(protocolRespHeader, 0);
-	response.set(wsLocal204Payload, protocolRespHeader.byteLength);
+	response.set(LOCAL_204_KEEP_ALIVE_BYTES, protocolRespHeader.byteLength);
 	return response;
 }
